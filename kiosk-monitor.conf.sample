@@ -13,11 +13,11 @@ FORCE_ROTATION=""              # normal | 90 | 180 | 270 | flipped | flipped-90 
 # ---- Instance 2 (optional, for second display) ---------------------------
 # Dual-display is tested end-to-end on both Wayland (labwc) and X11
 # (Chromium on one HDMI + VLC RTSP on the other, both kiosk-fullscreen).
-# On Wayland the script writes a labwc window rule that routes Chromium by
-# --class (identifier=) and VLC by --video-title (title=) to the configured
-# OUTPUT / OUTPUT2; both route reliably. On X11 each instance is positioned
-# directly via --window-position / --window-size and reaffirmed on every
-# health-check tick via wmctrl.
+# On Wayland fullscreen windows are placed by warping the pointer onto the
+# requested output before each launch (labwc placement policy "cursor", via
+# wlrctl). Labwc rules are still written for decoration/taskbar behavior and
+# as a backup for non-fullscreen windows. On X11 each instance is positioned
+# after launch and reaffirmed on every health-check tick via wmctrl.
 MODE2=""                          # "chrome", "vlc", or blank to disable
 URL2=""                           # URL / stream for second display
 OUTPUT2=""                        # e.g. HDMI-A-2; leave blank to auto-pick secondary
@@ -134,6 +134,7 @@ WAYLAND_REROUTE_SETTLE_INTERVAL=4   # seconds between settle re-nudges
 # routed to its HDMI by warping the pointer there before launch (placement
 # policy "cursor"). Needs the `wlrctl` package (installed by --install/--update).
 WAYLAND_CURSOR_ROUTING=auto     # auto | true | false
+WAYLAND_MAP_TIMEOUT=25          # max seconds to wait for a Wayland window to map
 SCREEN_DELAY=120                # skip freeze checks for first N seconds of runtime
 SCREEN_SAMPLE_MODE="sample"     # "sample" (top-left 50%) or "full"
 SCREEN_SAMPLE_BYTES=524288

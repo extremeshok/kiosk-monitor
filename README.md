@@ -162,6 +162,7 @@ VLC (`MODE=vlc`):
 | `WAYLAND_REROUTE_SETTLE_TICKS` | Extra labwc re-route nudges in the post-launch settle | `3` |
 | `WAYLAND_REROUTE_SETTLE_INTERVAL` | Seconds between settle re-nudges | `4` |
 | `WAYLAND_CURSOR_ROUTING` | Place fullscreen windows on their output by warping the pointer there before launch (`auto`/`true`/`false`; needs `wlrctl`) | `auto` |
+| `WAYLAND_MAP_TIMEOUT` | Max seconds to wait for a Wayland window to map before launching the next instance | `25` |
 | `SCREEN_DELAY`          | Seconds of runtime before freeze checks begin                   | `120` |
 | `SCREEN_SAMPLE_MODE`    | `sample` (top-left 50%) or `full` frame                         | `sample` |
 | `SCREEN_SAMPLE_BYTES`   | Byte-sampling fallback when image parsing fails                 | `524288` |

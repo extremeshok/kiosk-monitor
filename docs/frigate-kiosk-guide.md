@@ -325,12 +325,14 @@ doctor reports OK.
 ## Dual-display tested end-to-end
 
 Dual-display is tested on **both labwc Wayland and X11**. On Wayland
-the script drops a labwc window rule at install time so Chromium
-(matched by `--class`) and VLC (matched by `--video-title`) both land
-on the correct output. On X11 each instance is positioned directly via
-`--window-position` / `--window-size`, re-verified via `wmctrl` on
-every health-check tick so that VLC's `--loop` recreate-on-reconnect
-doesn't pull the window back onto the primary output.
+fullscreen windows are placed on the requested output by moving the
+pointer there before each launch (`wlrctl` + labwc placement policy
+`cursor`); labwc window rules are still written for decoration/taskbar
+behavior and as a backup for non-fullscreen windows. On X11 each
+instance is positioned directly via `--window-position` /
+`--window-size`, re-verified via `wmctrl` on every health-check tick so
+that VLC's `--loop` recreate-on-reconnect doesn't pull the window back
+onto the primary output.
 
 ## One-line uninstall
 

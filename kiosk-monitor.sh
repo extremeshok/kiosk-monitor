@@ -2,7 +2,7 @@
 # ======================================================================
 # Coded by Adrian Jon Kriel :: admin@extremeshok.com
 # ======================================================================
-# kiosk-monitor.sh :: version 6.10.3
+# kiosk-monitor.sh
 # ======================================================================
 # Kiosk watchdog for Raspberry Pi OS trixie 64-bit (or newer Debian/RPi).
 # Supports Chromium fullscreen kiosk and VLC fullscreen video playback,
@@ -28,7 +28,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.12.3"
+SCRIPT_VERSION="6.12.4"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -3695,11 +3695,10 @@ _tui_edit_instance2() {
 (Chromium on one HDMI and VLC RTSP on the other, both
 kiosk-fullscreen, both supervised independently).
 
-On Wayland the script writes labwc window rules to
-~/.config/labwc/rc.xml that route each instance to the requested
-output via MoveToOutput: Chromium is matched by --class
-(identifier=) and VLC by --video-title (title=). Both route
-reliably on labwc.
+On Wayland fullscreen windows are placed on the requested output by
+moving the pointer there before each launch (wlrctl + labwc placement
+policy cursor). Labwc window rules are still written for decoration /
+taskbar behavior and as a backup for non-fullscreen windows.
 
 On X11 each instance is routed after launch, and re-verified on
 every health-check tick, using wmctrl: the fullscreen state is
@@ -4736,13 +4735,46 @@ _doctor_check_runtime_config() {
 
 _doctor_check_required_commands() {
   local cmd
-  for cmd in curl flock sha256sum python3 grim wlr-randr; do
+  for cmd in curl flock sha256sum python3; do
     if command -v "$cmd" >/dev/null 2>&1; then
       doctor_ok "found command: $cmd"
     else
       doctor_error "missing command: $cmd"
     fi
   done
+}
+
+_doctor_check_session_commands() {
+  local cmd
+  case "${SESSION_TYPE:-}" in
+    wayland)
+      for cmd in grim wlr-randr; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+          doctor_ok "found command: $cmd"
+        else
+          doctor_error "missing command: $cmd"
+        fi
+      done
+      if [ "${#INSTANCES[@]}" -ge 2 ] && [ "${WAYLAND_CURSOR_ROUTING:-auto}" != "false" ]; then
+        if command -v wlrctl >/dev/null 2>&1; then
+          doctor_ok "found command: wlrctl (Wayland cursor routing)"
+        elif [ "${WAYLAND_CURSOR_ROUTING:-auto}" = "true" ]; then
+          doctor_error "missing command: wlrctl (required by WAYLAND_CURSOR_ROUTING=true)"
+        else
+          doctor_warn "missing command: wlrctl (Wayland dual-output cursor routing disabled; install wlrctl or set WAYLAND_CURSOR_ROUTING=false)"
+        fi
+      fi
+      ;;
+    x11)
+      for cmd in xset xrandr xwd; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+          doctor_ok "found command: $cmd"
+        else
+          doctor_error "missing command: $cmd"
+        fi
+      done
+      ;;
+  esac
 }
 
 _doctor_check_chromium_binary() {
@@ -5066,6 +5098,7 @@ doctor_self() {
   # discovery once here.
   PROFILE_RUNTIME_ROOT="${PROFILE_ROOT:-/home/${GUI_USER:-${USER:-pi}}/.local/share/kiosk-monitor}"
   setup_instances
+  _doctor_check_session_commands
   # If CHROME_VIA_JSMPEG=auto, resolve it now so the doctor check sees
   # the resolved boolean rather than the literal "auto" string. The
   # function emits info log lines about probes inline — useful for the
@@ -5201,7 +5234,6 @@ fi
 exec > >(tee -a "$LOG") 2>&1
 
 need_cmd curl; need_cmd flock; need_cmd sha256sum; need_cmd python3
-need_cmd grim; need_cmd wlr-randr
 
 # --- lock ---
 requested_lock="$LOCK_FILE"
@@ -5265,6 +5297,12 @@ if ! wait_for_wayland_ready "$GUI_UID"; then
   log "desktop session first (see the previous log lines for guidance)."
   exit 1
 fi
+
+case "${SESSION_TYPE:-}" in
+  wayland) need_cmd grim; need_cmd wlr-randr ;;
+  x11)     need_cmd xrandr; need_cmd xwd ;;
+  *)       log "Error: no supported graphical session type detected."; exit 1 ;;
+esac
 
 # --- profile runtime (shared among chrome instances) ---
 PROFILE_PERSIST_ROOT="${PROFILE_ROOT:-/home/${GUI_USER}/.local/share/kiosk-monitor}"

@@ -4,6 +4,27 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.12.4] — 2026-07-06
+
+### Fixed
+
+- Removed stale static version text from the script banner so `--version`,
+  `--doctor`, and the source all report from the single `SCRIPT_VERSION`
+  value.
+- Updated the sample config, TUI help, and Frigate guide to describe the
+  current Wayland dual-display routing model: fullscreen windows are placed
+  via `wlrctl` cursor placement, while labwc window rules remain as decoration
+  handling and a non-fullscreen backup.
+- Runtime command checks are now session-specific. X11 fallback startup no
+  longer fails early because Wayland-only tools such as `grim` or `wlr-randr`
+  are missing.
+
+### Added
+
+- Documented `WAYLAND_MAP_TIMEOUT` in the README and sample config.
+- `--doctor` now checks Wayland/X11 session-specific tools and warns when
+  `wlrctl` is missing for dual-output Wayland cursor routing.
+
 ## [6.12.3] — 2026-06-17
 
 ### Fixed
