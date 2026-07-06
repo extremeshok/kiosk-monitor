@@ -1,0 +1,30 @@
+name: integration
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bash-harness:
+    name: Bash test harness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install runtime used by tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3
+
+      - name: Run bash test harness
+        run: tests/run.sh

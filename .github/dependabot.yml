@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Keep third-party GitHub Actions pinned to the latest commit SHA.
+  # Dependabot opens a PR when a pinned action has a new release. Review
+  # action changelogs before merging.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+      include: scope
+    labels:
+      - "dependencies"
+      - "github-actions"

@@ -1,0 +1,46 @@
+name: shellcheck
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck + bash -n
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: bash -n (syntax)
+        run: |
+          bash -n kiosk-monitor.sh
+          bash -n kiosk-monitor.bash-completion
+          bash -n docs/media/record-tui.sh
+          for f in tests/*.sh; do
+            [[ -f "$f" ]] && bash -n "$f"
+          done
+
+      - name: ShellCheck
+        run: |
+          shellcheck -x -S warning kiosk-monitor.sh
+          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh
+
+      - name: CLI smoke tests
+        run: |
+          ./kiosk-monitor.sh --version
+          ./kiosk-monitor.sh --help

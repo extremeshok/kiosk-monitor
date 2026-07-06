@@ -1,0 +1,78 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+jobs:
+  release-assets:
+    name: Build + attach release assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Guard ref_name shape
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          case "$REF_NAME" in
+            v[0-9]*.[0-9]*.[0-9]*|v[0-9]*.[0-9]*.[0-9]*-*) ;;
+            *) echo "unexpected ref_name: $REF_NAME" >&2; exit 1 ;;
+          esac
+
+      - name: Verify version matches tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          expected="${REF_NAME#v}"
+          expected="${expected%%-*}"
+          script_ver=$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' kiosk-monitor.sh | head -1)
+          if [[ "$script_ver" != "$expected" ]]; then
+            echo "SCRIPT_VERSION ($script_ver) does not match tag ($expected)" >&2
+            exit 1
+          fi
+          ./kiosk-monitor.sh --version | grep -Fx "$expected"
+
+      - name: Prepare release assets
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          cp kiosk-monitor.sh "dist/kiosk-monitor-${REF_NAME}.sh"
+          cp kiosk-monitor.conf.sample "dist/kiosk-monitor-${REF_NAME}.conf.sample"
+          cp kiosk-monitor.service "dist/kiosk-monitor-${REF_NAME}.service"
+          cp kiosk-monitor.bash-completion "dist/kiosk-monitor-${REF_NAME}.bash-completion"
+          chmod 0755 "dist/kiosk-monitor-${REF_NAME}.sh"
+          (
+            cd dist
+            sha256sum \
+              "kiosk-monitor-${REF_NAME}.sh" \
+              "kiosk-monitor-${REF_NAME}.conf.sample" \
+              "kiosk-monitor-${REF_NAME}.service" \
+              "kiosk-monitor-${REF_NAME}.bash-completion" \
+              > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b
+        with:
+          name: ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}
+          files: |
+            dist/kiosk-monitor-${{ github.ref_name }}.sh
+            dist/kiosk-monitor-${{ github.ref_name }}.conf.sample
+            dist/kiosk-monitor-${{ github.ref_name }}.service
+            dist/kiosk-monitor-${{ github.ref_name }}.bash-completion
+            dist/SHA256SUMS
