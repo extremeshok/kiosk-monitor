@@ -135,6 +135,13 @@ WAYLAND_REROUTE_SETTLE_INTERVAL=4   # seconds between settle re-nudges
 # policy "cursor"). Needs the `wlrctl` package (installed by --install/--update).
 WAYLAND_CURSOR_ROUTING=auto     # auto | true | false
 WAYLAND_MAP_TIMEOUT=25          # max seconds to wait for a Wayland window to map
+# All of the above just nudges placement and hopes it stuck. WAYLAND_PLACEMENT_VERIFY
+# closes the loop: ground-truth each VLC's actual output via the compositor's
+# wlr-foreign-toplevel protocol and restart an instance confirmed stuck on the
+# wrong screen (e.g. after an RTSP-triggered surface remap lands under the
+# parked cursor, which a fullscreen window can't be moved off of afterwards).
+WAYLAND_PLACEMENT_VERIFY=auto        # auto | true | false
+WAYLAND_PLACEMENT_BAD_TICKS=2        # consecutive wrong-output ticks before restarting
 SCREEN_DELAY=120                # skip freeze checks for first N seconds of runtime
 SCREEN_SAMPLE_MODE="sample"     # "sample" (top-left 50%) or "full"
 SCREEN_SAMPLE_BYTES=524288

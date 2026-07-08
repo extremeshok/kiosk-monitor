@@ -4,6 +4,32 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.13.0] — 2026-07-08
+
+### Added
+
+- Wayland window-placement verification: a pure-stdlib probe speaks the
+  compositor's `zwlr_foreign_toplevel_manager_v1` protocol directly to read
+  back which HDMI each VLC window is actually on, closing the loop on the
+  cursor-placement + window-rule nudging that previously just hoped placement
+  stuck. The watchdog now detects a fullscreen VLC confirmed sitting on the
+  wrong output and restarts it after a cheap correction attempt (cursor warp
+  + rule nudge) fails to fix it in one tick.
+- New `WAYLAND_PLACEMENT_VERIFY` (default `auto`) and
+  `WAYLAND_PLACEMENT_BAD_TICKS` (default `2`) knobs.
+- `--doctor` reports each vlc instance's actual vs. configured output when
+  the probe is available.
+
+### Fixed
+
+- Dual-VLC feeds could silently swap or stack onto a single output after an
+  RTSP-triggered surface remap and stay wrong indefinitely — the surface
+  remaps under wherever the cursor last parked (the primary output), and
+  labwc's `MoveToOutput` is a no-op on fullscreen windows so nothing could
+  move it back. The per-output screen-hash stall detector didn't catch it
+  either: the desktop taskbar clock on the wrongly-empty output changes every
+  minute, which reset the "screen unchanged" counter before it could fire.
+
 ## [6.12.4] — 2026-07-06
 
 ### Fixed

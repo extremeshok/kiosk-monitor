@@ -28,7 +28,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.12.4"
+SCRIPT_VERSION="6.13.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -256,6 +256,22 @@ WAYLAND_CURSOR_ROUTING="${WAYLAND_CURSOR_ROUTING:-auto}"   # auto | true | false
 # one (so a slow/late map can't land on the next instance's output). Sized for
 # an HEVC stream's first-keyframe wait + software-decode spin-up.
 WAYLAND_MAP_TIMEOUT="${WAYLAND_MAP_TIMEOUT:-25}"
+# All of the above is open-loop: it nudges placement and hopes. A VLC surface
+# that remaps after an RTSP hiccup lands wherever the cursor last parked
+# (the primary output) and nothing can move a fullscreen window after the
+# fact, so a wrong remap stays wrong forever with no signal to the watchdog.
+# WAYLAND_PLACEMENT_VERIFY closes the loop: ground-truth each VLC instance's
+# actual output via the compositor's wlr-foreign-toplevel protocol and
+# restart an instance that's confirmed stuck on the wrong screen. auto =
+# enable on Wayland when python3 is present (always true on the target
+# image). Needs no extra package — the probe speaks the Wayland protocol
+# directly over the existing socket.
+WAYLAND_PLACEMENT_VERIFY="${WAYLAND_PLACEMENT_VERIFY:-auto}"   # auto | true | false
+# Consecutive bad ticks (confirmed on the wrong output) before restarting the
+# instance. 1 tick attempts a cheap correction (cursor warp + rule nudge)
+# first, so the default of 2 gives that correction one full tick to take
+# before falling back to a restart.
+WAYLAND_PLACEMENT_BAD_TICKS="${WAYLAND_PLACEMENT_BAD_TICKS:-2}"
 
 # Log rotation (in-process, copy-truncate so the tee fd stays valid)
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"     # 2 MiB
@@ -333,6 +349,13 @@ normalize_config_values() {
   if ! [[ "$SCREEN_SAMPLE_BYTES" =~ ^[0-9]+$ ]] || [ "$SCREEN_SAMPLE_BYTES" -le 0 ]; then
     SCREEN_SAMPLE_BYTES=524288
   fi
+
+  # A non-numeric value would abort the watchdog at the first -ge
+  # comparison under `set -e`, so sanitize here rather than at use-time.
+  if ! [[ "${WAYLAND_PLACEMENT_BAD_TICKS:-2}" =~ ^[0-9]+$ ]] || [ "${WAYLAND_PLACEMENT_BAD_TICKS:-2}" -lt 1 ]; then
+    echo "Warning: invalid WAYLAND_PLACEMENT_BAD_TICKS='${WAYLAND_PLACEMENT_BAD_TICKS:-}' (must be an integer >= 1; falling back to 2)" >&2
+    WAYLAND_PLACEMENT_BAD_TICKS=2
+  fi
 }
 
 # main_init: orchestrates the post-config-load setup that used to live as
@@ -397,6 +420,14 @@ declare -A INSTANCE_FORCE_RESOLUTION=()
 declare -A INSTANCE_FORCE_ROTATION=()
 declare -A INSTANCE_CLASS=()
 declare -A INSTANCE_ON_WAITING_PAGE=()
+# INSTANCE_ACTUAL_OUTPUT[id]: comma-separated output(s) the wlr-foreign-toplevel
+# probe last observed the instance's window on ("-"/empty = unknown — probe
+# didn't see this title, or hasn't attached an output yet). Only populated for
+# vlc instances; refreshed by refresh_actual_placements.
+declare -A INSTANCE_ACTUAL_OUTPUT=()
+# INSTANCE_MISPLACED_COUNT[id]: consecutive watchdog ticks instance_placement_ok
+# has been false for this instance. Reset on a good tick or a fresh launch.
+declare -A INSTANCE_MISPLACED_COUNT=()
 INSTANCES=()
 
 # ======================================================================
@@ -1959,6 +1990,9 @@ launch_instance() {
   # (see wayland_settle_reroute / the watchdog loop) knows this instance's
   # surface may still be mapping.
   INSTANCE_LAUNCHED_AT[$id]=$(date +%s)
+  # A fresh launch gets a clean slate for placement verification — any prior
+  # misplaced-tick count belonged to the surface we just replaced.
+  INSTANCE_MISPLACED_COUNT[$id]=0
   # Wayland multi-output: warp the cursor onto this instance's output so its
   # (fullscreen) window maps there (placement policy "cursor"). The cursor
   # stays put until the next launch / park, so a late-mapping HEVC surface
@@ -1991,13 +2025,36 @@ launch_instance() {
 # display on the desktop. Re-nudging a handful of times catches the late map.
 # Wayland + multi-output only; calls reload_labwc_window_rules (itself a no-op
 # off Wayland / when labwc isn't running). Tunable via WAYLAND_REROUTE_SETTLE_*.
+#
+# When the placement probe is available, each settle tick checks actual
+# placement instead of nudging blind: stop as soon as every vlc instance is
+# confirmed on its target output (saves the remaining ticks), and only warp
+# the cursor for instances still confirmed wrong. Without the probe this
+# degrades to the original behavior — nudge and hope.
 wayland_settle_reroute() {
   [ "${SESSION_TYPE:-}" = "wayland" ] || return 0
   reload_labwc_window_rules                      # immediate (covers fast H.264 maps)
   [ "${#INSTANCES[@]}" -ge 2 ] || return 0
-  local n="${WAYLAND_REROUTE_SETTLE_TICKS:-3}" i=0
+  local use_probe=false
+  wayland_placement_verify_enabled && use_probe=true
+  local n="${WAYLAND_REROUTE_SETTLE_TICKS:-3}" i=0 id all_ok
   while [ "$i" -lt "$n" ]; do
     sleep "${WAYLAND_REROUTE_SETTLE_INTERVAL:-4}"
+    if [ "$use_probe" = true ] && refresh_actual_placements; then
+      all_ok=true
+      for id in "${INSTANCES[@]}"; do
+        [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] && [ -n "${INSTANCE_OUTPUT[$id]:-}" ] || continue
+        instance_placement_ok "$id" || all_ok=false
+      done
+      if [ "$all_ok" = true ]; then
+        debug "wayland settle: placement confirmed on target outputs after $((i + 1)) tick(s)"
+        break
+      fi
+      for id in "${INSTANCES[@]}"; do
+        [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] && [ -n "${INSTANCE_OUTPUT[$id]:-}" ] || continue
+        instance_placement_ok "$id" || warp_cursor_to_output "${INSTANCE_OUTPUT[$id]}"
+      done
+    fi
     reload_labwc_window_rules
     i=$((i + 1))
   done
@@ -2052,6 +2109,266 @@ wait_for_window_mapped() {
   if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then match="title:$cls"; else match="app_id:$cls"; fi
   as_gui timeout "${WAYLAND_MAP_TIMEOUT:-25}" wlrctl toplevel waitfor "$match" >/dev/null 2>&1 || true
   return 0
+}
+
+# wayland_probe_toplevel_outputs: ground-truth window placement, bypassing
+# the cursor-placement/window-rule guesswork above entirely. Speaks the
+# Wayland wire protocol directly against zwlr_foreign_toplevel_manager_v1 —
+# there's no CLI (wlrctl included) that exposes toplevel<->output membership,
+# only this protocol does. Pure stdlib so it needs nothing beyond python3.
+# Prints one line per toplevel: "title<TAB>outputs" (outputs comma-separated,
+# "-" if the compositor hasn't attached one yet). Read-only. Non-zero exit
+# means the probe couldn't complete (protocol unsupported, socket
+# unreachable, timeout) — callers must treat that as "unknown", not
+# "misplaced".
+wayland_probe_toplevel_outputs() {
+  as_gui timeout 10 python3 - <<'PYEOF'
+import os, socket, struct, sys, time
+
+TIMEOUT = float(os.environ.get("WL_PROBE_TIMEOUT", "5"))
+
+def die(msg, code=1):
+    print("wl-probe: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+rt = os.environ.get("XDG_RUNTIME_DIR")
+disp = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+if not rt:
+    die("XDG_RUNTIME_DIR not set")
+path = disp if disp.startswith("/") else os.path.join(rt, disp)
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(TIMEOUT)
+try:
+    sock.connect(path)
+except OSError as e:
+    die("connect %s: %s" % (path, e))
+
+next_id = 2
+def new_id():
+    global next_id
+    i = next_id
+    next_id += 1
+    return i
+
+def msg(obj, opcode, args=b""):
+    size = 8 + len(args)
+    return struct.pack("<II", obj, (size << 16) | opcode) + args
+
+def warg(s):
+    b = s.encode() + b"\0"
+    pad = (-len(b)) % 4
+    return struct.pack("<I", len(b)) + b + b"\0" * pad
+
+buf = b""
+def read_more():
+    global buf
+    try:
+        chunk = sock.recv(65536)
+    except socket.timeout:
+        die("timeout waiting for compositor")
+    if not chunk:
+        die("compositor closed connection")
+    buf += chunk
+
+def next_event():
+    global buf
+    while len(buf) < 8:
+        read_more()
+    obj, so = struct.unpack_from("<II", buf, 0)
+    size, opcode = so >> 16, so & 0xFFFF
+    while len(buf) < size:
+        read_more()
+    payload = buf[8:size]
+    buf = buf[size:]
+    return obj, opcode, payload
+
+def p_uint(p, off):  return struct.unpack_from("<I", p, off)[0], off + 4
+def p_str(p, off):
+    n, off = p_uint(p, off)
+    s = p[off:off + n - 1].decode("utf-8", "replace") if n else ""
+    off += n + ((-n) % 4)
+    return s, off
+
+DISPLAY = 1
+registry = new_id()
+sock.sendall(msg(DISPLAY, 1, struct.pack("<I", registry)))
+
+iface_of = {registry: "wl_registry"}
+globals_seen = []
+outputs = {}
+toplevels = {}
+mgr_id = None
+
+def roundtrip(handler):
+    cb = new_id()
+    iface_of[cb] = "wl_callback"
+    sock.sendall(msg(DISPLAY, 0, struct.pack("<I", cb)))
+    deadline = time.time() + TIMEOUT
+    while True:
+        if time.time() > deadline:
+            die("roundtrip timeout")
+        obj, opcode, p = next_event()
+        iface = iface_of.get(obj)
+        if obj == DISPLAY and opcode == 0:
+            oid, off = p_uint(p, 0)
+            code, off = p_uint(p, off)
+            emsg, off = p_str(p, off)
+            die("protocol error obj=%d code=%d: %s" % (oid, code, emsg))
+        if obj == DISPLAY and opcode == 1:
+            continue
+        if iface == "wl_callback" and opcode == 0 and obj == cb:
+            return
+        handler(obj, opcode, p, iface)
+
+def on_event(obj, opcode, p, iface):
+    global mgr_id
+    if iface == "wl_registry" and opcode == 0:
+        name, off = p_uint(p, 0)
+        intf, off = p_str(p, off)
+        ver, off = p_uint(p, off)
+        globals_seen.append((name, intf, ver))
+    elif iface == "wl_output":
+        if opcode == 4:
+            nm, _ = p_str(p, 0)
+            outputs[obj] = nm
+    elif iface == "zwlr_foreign_toplevel_manager_v1":
+        if opcode == 0:
+            hid, _ = p_uint(p, 0)
+            iface_of[hid] = "zwlr_foreign_toplevel_handle_v1"
+            toplevels[hid] = {"title": "", "outputs": set()}
+    elif iface == "zwlr_foreign_toplevel_handle_v1":
+        t = toplevels.get(obj)
+        if t is None:
+            return
+        if opcode == 0:
+            t["title"], _ = p_str(p, 0)
+        elif opcode == 2:
+            oid, _ = p_uint(p, 0)
+            t["outputs"].add(oid)
+        elif opcode == 3:
+            oid, _ = p_uint(p, 0)
+            t["outputs"].discard(oid)
+        elif opcode == 6:
+            toplevels.pop(obj, None)
+
+roundtrip(on_event)
+
+binds = b""
+for name, intf, ver in globals_seen:
+    if intf == "wl_output":
+        oid = new_id()
+        iface_of[oid] = "wl_output"
+        outputs[oid] = ""
+        binds += msg(registry, 0, struct.pack("<I", name) + warg(intf)
+                     + struct.pack("<II", min(4, ver), oid))
+    elif intf == "zwlr_foreign_toplevel_manager_v1":
+        mgr_id = new_id()
+        iface_of[mgr_id] = intf
+        binds += msg(registry, 0, struct.pack("<I", name) + warg(intf)
+                     + struct.pack("<II", min(3, ver), mgr_id))
+if mgr_id is None:
+    die("compositor lacks zwlr_foreign_toplevel_manager_v1", 2)
+sock.sendall(binds)
+
+roundtrip(on_event)
+roundtrip(on_event)
+
+for t in toplevels.values():
+    outs = ",".join(sorted(outputs.get(o, "?") for o in t["outputs"])) or "-"
+    print("%s\t%s" % (t["title"] or "-", outs))
+PYEOF
+}
+
+# wayland_placement_verify_enabled: true when we should ground-truth window
+# placement via wayland_probe_toplevel_outputs (Wayland, not disabled,
+# python3 available).
+wayland_placement_verify_enabled() {
+  [ "${SESSION_TYPE:-}" = "wayland" ] || return 1
+  [ "${WAYLAND_PLACEMENT_VERIFY:-auto}" != "false" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# refresh_actual_placements: run the probe once and record each vlc
+# instance's actual output(s) in INSTANCE_ACTUAL_OUTPUT, keyed by matching
+# the probe's window title against INSTANCE_CLASS. Chrome windows aren't
+# checked — Chromium's kiosk window doesn't reliably expose a title we could
+# match back to an instance id the way VLC's does. Clears every entry and
+# returns non-zero when the probe itself fails, so a transient probe hiccup
+# reads as "unknown" (instance_placement_ok gives the benefit of the doubt)
+# rather than stale data being mistaken for a fresh confirmation.
+refresh_actual_placements() {
+  local probe_out id title outs ok=0
+  probe_out=$(wayland_probe_toplevel_outputs 2>/dev/null) && ok=1
+  for id in "${INSTANCES[@]}"; do INSTANCE_ACTUAL_OUTPUT[$id]=""; done
+  [ "$ok" -eq 1 ] || return 1
+  while IFS=$'\t' read -r title outs; do
+    [ -n "$title" ] || continue
+    for id in "${INSTANCES[@]}"; do
+      [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || continue
+      [ "${INSTANCE_CLASS[$id]:-}" = "$title" ] && INSTANCE_ACTUAL_OUTPUT[$id]="$outs"
+    done
+  done <<< "$probe_out"
+  return 0
+}
+
+# instance_placement_ok: true when the probe hasn't given us a usable reading
+# for this instance yet (benefit of the doubt — a false "misplaced" would
+# restart a perfectly healthy feed) or the instance's target output is among
+# the output(s) the probe actually observed its window on.
+instance_placement_ok() {
+  local id=$1
+  local actual="${INSTANCE_ACTUAL_OUTPUT[$id]:-}"
+  [ -n "$actual" ] && [ "$actual" != "-" ] || return 0
+  local target="${INSTANCE_OUTPUT[$id]:-}"
+  [ -n "$target" ] || return 0
+  case ",$actual," in
+    *",$target,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# placement_watchdog_step: one watchdog tick's placement verdict + reaction
+# for a single instance. A fullscreen VLC surface can remap after an RTSP
+# hiccup and land wherever the cursor last parked (the primary output) —
+# labwc can't MoveToOutput a fullscreen window afterwards, so a bad remap
+# never self-corrects and the open-loop launch/settle nudges have no way to
+# notice. On a confirmed-wrong tick: count it, try a cheap correction
+# (cursor warp + rule nudge) on the first, and restart the instance once
+# WAYLAND_PLACEMENT_BAD_TICKS consecutive bad ticks accumulate.
+#
+# Returns 0 when the caller should carry on with the tick's remaining
+# checks (verification off, not a dual-output vlc instance, still inside
+# its launch/map window, placement ok or unknown) and 1 when the instance
+# was handled as misplaced this tick, so the caller must skip the rest of
+# its checks (the stall/health logic would double-count a wrong-output
+# window as unhealthy).
+placement_watchdog_step() {
+  local id=$1 now=$2
+  wayland_placement_verify_enabled || return 0
+  [ "${#INSTANCES[@]}" -ge 2 ] || return 0
+  [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || return 0
+  [ -n "${INSTANCE_OUTPUT[$id]:-}" ] || return 0
+  # Skip instances still inside their own launch/map window so a surface
+  # that hasn't mapped yet isn't judged.
+  [ "$((now - ${INSTANCE_LAUNCHED_AT[$id]:-0}))" -ge 10 ] || return 0
+  if instance_placement_ok "$id"; then
+    INSTANCE_MISPLACED_COUNT[$id]=0
+    return 0
+  fi
+  INSTANCE_MISPLACED_COUNT[$id]=$(( ${INSTANCE_MISPLACED_COUNT[$id]:-0} + 1 ))
+  log_instance "$id" "window on ${INSTANCE_ACTUAL_OUTPUT[$id]} — expected ${INSTANCE_OUTPUT[$id]} (${INSTANCE_MISPLACED_COUNT[$id]}/${WAYLAND_PLACEMENT_BAD_TICKS:-2})"
+  if [ "${INSTANCE_MISPLACED_COUNT[$id]}" -eq 1 ]; then
+    warp_cursor_to_output "${INSTANCE_OUTPUT[$id]}"
+    reload_labwc_window_rules "$id"
+  fi
+  if [ "${INSTANCE_MISPLACED_COUNT[$id]}" -ge "${WAYLAND_PLACEMENT_BAD_TICKS:-2}" ]; then
+    log_instance "$id" "window stuck on wrong output — restarting"
+    INSTANCE_MISPLACED_COUNT[$id]=0
+    record_restart_instance "$id"
+  fi
+  return 1
 }
 
 stop_instance() {
@@ -2990,6 +3307,8 @@ EOF
     emit_config_line WAYLAND_REROUTE_SETTLE_INTERVAL "${WAYLAND_REROUTE_SETTLE_INTERVAL:-4}"
     emit_config_line WAYLAND_CURSOR_ROUTING "${WAYLAND_CURSOR_ROUTING:-auto}"
     emit_config_line WAYLAND_MAP_TIMEOUT "${WAYLAND_MAP_TIMEOUT:-25}"
+    emit_config_line WAYLAND_PLACEMENT_VERIFY "${WAYLAND_PLACEMENT_VERIFY:-auto}"
+    emit_config_line WAYLAND_PLACEMENT_BAD_TICKS "${WAYLAND_PLACEMENT_BAD_TICKS:-2}"
     emit_config_line FRIGATE_BIRDSEYE_AUTO_FILL "${FRIGATE_BIRDSEYE_AUTO_FILL:-false}"
     emit_config_line FRIGATE_BIRDSEYE_WIDTH  "${FRIGATE_BIRDSEYE_WIDTH:-}"
     emit_config_line FRIGATE_BIRDSEYE_HEIGHT "${FRIGATE_BIRDSEYE_HEIGHT:-}"
@@ -4856,6 +5175,22 @@ _doctor_check_outputs_and_mapping() {
       doctor_warn "instance $id output is not currently connected: $req"
     fi
   done
+  # Ground-truth actual window placement where the probe is available —
+  # connected-but-empty (or swapped) outputs are exactly the failure mode
+  # placement verification exists to catch, so surface it here too.
+  if wayland_placement_verify_enabled && refresh_actual_placements; then
+    local actual
+    for id in "${INSTANCES[@]}"; do
+      [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] && [ -n "${INSTANCE_OUTPUT[$id]:-}" ] || continue
+      actual="${INSTANCE_ACTUAL_OUTPUT[$id]:-}"
+      [ -n "$actual" ] && [ "$actual" != "-" ] || continue
+      if instance_placement_ok "$id"; then
+        doctor_ok "instance $id window confirmed on ${INSTANCE_OUTPUT[$id]}"
+      else
+        doctor_warn "instance $id window is actually on $actual, not the configured ${INSTANCE_OUTPUT[$id]}"
+      fi
+    done
+  fi
 }
 
 # CHROME_VIA_JSMPEG_RESOLVED_REASON: set by _resolve_chrome_via_jsmpeg_auto
@@ -5466,6 +5801,12 @@ while true; do
       fi
     done
   fi
+  # Ground-truth placement once per tick (shared by every instance below)
+  # rather than re-probing per instance — one compositor round-trip covers
+  # both windows.
+  if wayland_placement_verify_enabled && [ "${#INSTANCES[@]}" -ge 2 ]; then
+    refresh_actual_placements || true
+  fi
   for id in "${INSTANCES[@]}"; do
     pid="${INSTANCE_PID[$id]:-}"
 
@@ -5509,6 +5850,15 @@ while true; do
     if ! process_alive "$pid"; then
       log_instance "$id" "PID $pid vanished — restarting"
       record_restart_instance "$id"
+      continue
+    fi
+
+    # 1.5. Wayland placement verification — restart a fullscreen VLC that
+    #      the probe confirms is stuck on the wrong output (see
+    #      placement_watchdog_step for the full rationale). Non-zero means
+    #      the instance was handled as misplaced this tick and the
+    #      remaining checks must be skipped.
+    if ! placement_watchdog_step "$id" "$now"; then
       continue
     fi
 

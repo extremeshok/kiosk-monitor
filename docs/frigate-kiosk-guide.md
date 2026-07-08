@@ -328,8 +328,13 @@ Dual-display is tested on **both labwc Wayland and X11**. On Wayland
 fullscreen windows are placed on the requested output by moving the
 pointer there before each launch (`wlrctl` + labwc placement policy
 `cursor`); labwc window rules are still written for decoration/taskbar
-behavior and as a backup for non-fullscreen windows. On X11 each
-instance is positioned directly via `--window-position` /
+behavior and as a backup for non-fullscreen windows. That placement is
+then verified, not assumed: `WAYLAND_PLACEMENT_VERIFY` (default `auto`)
+reads back each VLC window's actual output via the compositor's
+wlr-foreign-toplevel protocol, so a surface that remaps onto the wrong
+HDMI after an RTSP hiccup gets caught and the affected instance
+restarted instead of leaving a display stranded on the desktop. On X11
+each instance is positioned directly via `--window-position` /
 `--window-size`, re-verified via `wmctrl` on every health-check tick so
 that VLC's `--loop` recreate-on-reconnect doesn't pull the window back
 onto the primary output.
