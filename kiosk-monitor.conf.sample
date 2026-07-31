@@ -105,8 +105,12 @@ WAYLAND_READY_TIMEOUT=300       # wait for wayland-N socket + labwc to be up
 SESSION_READY_DELAY=0
 SESSION_READY_CMD=""
 SESSION_READY_TIMEOUT=0
-WAIT_FOR_URL=true               # chrome waiting page + VLC http/https startup gate
-WAIT_FOR_URL_TIMEOUT=0          # VLC startup gate timeout; 0 = wait forever
+WAIT_FOR_URL=true               # chrome waiting page + VLC startup gate
+WAIT_FOR_URL_TIMEOUT=0          # VLC startup gate timeout; 0 = wait forever (http)
+WAIT_FOR_RTSP_TIMEOUT=60        # cap for the vlc rtsp:// startup gate — a dead
+                                #   stream must not block the other instance's
+                                #   launch; after this VLC launches and retries.
+                                #   0 disables the gate (never "wait forever")
 CHROME_LAUNCH_DELAY=3
 CHROME_READY_DELAY=2
 VLC_LAUNCH_DELAY=3
@@ -115,7 +119,12 @@ VLC_LAUNCH_DELAY=3
 HEALTH_INTERVAL=30              # seconds between watchdog iterations
 HEALTH_CONNECT_TIMEOUT=3
 HEALTH_TOTAL_TIMEOUT=8
-HEALTH_RETRIES=6                # failed http probes before restarting
+HEALTH_RETRIES=6                # failed health probes before restarting
+HEALTH_RTSP=auto                # probe vlc rtsp:// sources with ffprobe each tick
+                                #   (auto = when ffprobe is installed). Catches a
+                                #   dead stream that VLC's --loop retries forever
+                                #   with no window — screen shows bare desktop
+                                #   while process liveness reads healthy
 STALL_RETRIES=3                 # identical-frame hashes before restarting chrome
 VLC_STALL_RETRIES=20            # identical-frame hashes before restarting vlc
                                 #   (a live camera/birdseye can be static for
@@ -142,6 +151,8 @@ WAYLAND_MAP_TIMEOUT=25          # max seconds to wait for a Wayland window to ma
 # parked cursor, which a fullscreen window can't be moved off of afterwards).
 WAYLAND_PLACEMENT_VERIFY=auto        # auto | true | false
 WAYLAND_PLACEMENT_BAD_TICKS=2        # consecutive wrong-output ticks before restarting
+WAYLAND_NO_WINDOW_TICKS=4            # probe-confirmed "vlc has no window at all"
+                                     #   ticks before restarting (desktop showing)
 SCREEN_DELAY=120                # skip freeze checks for first N seconds of runtime
 SCREEN_SAMPLE_MODE="sample"     # "sample" (top-left 50%) or "full"
 SCREEN_SAMPLE_BYTES=524288

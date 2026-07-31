@@ -4,6 +4,72 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.14.0] — 2026-07-31
+
+### Added
+
+- Real health checks for VLC RTSP sources: every watchdog tick now probes
+  each vlc instance's `rtsp://` URL with ffprobe (`HEALTH_RTSP`, default
+  `auto` = on when ffprobe is installed). A server that accepts TCP but never
+  delivers a stream — e.g. a Frigate `birdseye` restream whose Frigate
+  backend has died while go2rtc keeps relaying the direct camera feeds —
+  now counts as a health failure, is logged every tick, and restarts the
+  instance after `HEALTH_RETRIES` consecutive failures. Probe failures are
+  only counted while the instance's window is *not* confirmed mapped: the
+  probe opens its own tcp-transport RTSP session, so a session-capped
+  camera or a deliberately-UDP source could otherwise fail probes forever
+  while VLC plays fine — a visibly working feed is never restarted on
+  probe evidence alone, and a truly dead source has no window anyway.
+- No-window detection: the wlr-foreign-toplevel placement probe now also
+  reports when a vlc instance has *no* window on any output (VLC alive in
+  `--loop` retry against a dead stream never maps a surface, so the screen
+  shows bare desktop). Probe-confirmed absence for `WAYLAND_NO_WINDOW_TICKS`
+  (default 4) consecutive ticks past the map grace restarts the instance.
+  The probe now runs for single-instance setups too.
+- `--status` reports live runtime health from a per-tick watchdog snapshot
+  (`/dev/shm/kiosk-monitor.state`): per-instance verdict (`healthy`,
+  `no-window`, `source-unreachable`, `wrong-output`, `stalling`,
+  `output-disconnected`, `process-down`), window mapped/absent, actual vs
+  target output, and health/stall counters — instead of only config and
+  systemd unit state, which read "all fine" through a dead-source outage
+  with the desktop on screen.
+- `--doctor` probes each vlc instance's rtsp stream for real and reports an
+  error when the source is unreachable or delivers no video.
+- New knobs: `HEALTH_RTSP` (auto|true|false), `WAIT_FOR_RTSP_TIMEOUT`
+  (default 60), `WAYLAND_NO_WINDOW_TICKS` (default 4), `STATE_FILE`.
+
+### Fixed
+
+- The startup "waiting for `rtsp://…`" gate was dead code —
+  `wait_for_url_ready_instance` returned immediately for vlc instances, so
+  a stream that was already down at boot launched VLC into a silent
+  connect-retry loop with nothing on screen and nothing in the log. The
+  gate now really probes rtsp sources, bounded by `WAIT_FOR_RTSP_TIMEOUT`
+  so one dead source can't hold the other instance's launch hostage.
+- The URL-gate timeout now uses a wall-clock deadline instead of counting
+  sleep iterations, which under-counted whenever a single probe took
+  several seconds (a "60s" cap could stretch toward 13 minutes).
+  `WAIT_FOR_RTSP_TIMEOUT=0` disables the gate rather than meaning "wait
+  forever" — the cap exists precisely so one dead stream can't hold the
+  other instance's launch hostage.
+- `HEALTH_TOTAL_TIMEOUT` and `HEALTH_INTERVAL` are sanitized at config
+  load: both now feed arithmetic expansions, where a non-numeric value
+  would abort the watchdog outright (previously a bad value only made
+  curl error and carry on).
+- `--status` verdicts only flip on persistent evidence (a counter at half
+  its restart threshold) — a single flaky probe or one static frame on an
+  idle camera no longer flags a healthy feed — and the snapshot reader
+  can't abort `--status` mid-output if the watchdog removes the file
+  between the existence check and the reads. Snapshot write failures log
+  a one-time warning instead of failing silently.
+- A 13-hour incident on a production dual-VLC kiosk motivated all of the
+  above: the birdseye source died at the server, VLC-1 retried
+  `Failed to connect` every ~5s with no window while the big screen showed
+  wallpaper, and process liveness, the first-frame-gated stall hash (reset
+  every minute by the desktop clock regardless), placement verification's
+  benefit-of-the-doubt on missing windows, and a config-only `--status`
+  all reported healthy.
+
 ## [6.13.0] — 2026-07-08
 
 ### Added

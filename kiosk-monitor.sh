@@ -28,7 +28,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.13.0"
+SCRIPT_VERSION="6.14.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -95,6 +95,10 @@ BASE_URL="${BASE_URL:-$DEFAULT_BASE_URL}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 SERVICE_PATH="${SERVICE_PATH:-/etc/systemd/system/kiosk-monitor.service}"
 LOCK_FILE="${LOCK_FILE:-/var/lock/kiosk-monitor.lock}"
+# Per-tick watchdog snapshot consumed by --status so it can report what the
+# watchdog actually sees (window mapped? source reachable? right output?)
+# instead of only config + systemd uptime. tmpfs — gone on reboot by design.
+STATE_FILE="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
 
 # Legacy compatibility: accept BROWSER as a MODE alias.
 if [ -z "${MODE:-}" ] && [ -n "${BROWSER:-}" ]; then
@@ -228,6 +232,24 @@ CLEAN_RESET="${CLEAN_RESET:-600}"
 # truly unchanging output) still catches a genuinely wedged decoder while no
 # longer firing on idle cameras. Set lower if you prefer faster freeze recovery.
 VLC_STALL_RETRIES="${VLC_STALL_RETRIES:-20}"
+# Source-of-truth health for VLC RTSP feeds. VLC with --loop never exits on a
+# dead stream — it retries the MRL forever with no window mapped, so process
+# liveness reads "healthy" while the output sits on bare desktop, and the
+# screen-hash stall detector never arms (no first frame) or is reset by the
+# desktop clock. When enabled, every health tick probes the instance's
+# rtsp:// URL with ffprobe: a server that accepts TCP but never delivers a
+# stream (e.g. Frigate birdseye restream with a dead Frigate backend — the
+# go2rtc exec producer times out) counts as a health failure, is logged,
+# surfaced in --status, and restarts the instance at HEALTH_RETRIES
+# consecutive failures. auto = enable when ffprobe is installed (it is on
+# the stock trixie image, via ffmpeg).
+HEALTH_RTSP="${HEALTH_RTSP:-auto}"   # auto | true | false
+# Startup URL gate cap for VLC rtsp:// sources. WAIT_FOR_URL_TIMEOUT=0 means
+# "wait forever" for http targets, but one dead RTSP source must not hold the
+# other instance's launch hostage at boot — after this many seconds VLC
+# launches anyway and its own retry loop + the per-tick rtsp probe own the
+# outage. Consulted when WAIT_FOR_URL_TIMEOUT is 0 or larger than this cap.
+WAIT_FOR_RTSP_TIMEOUT="${WAIT_FOR_RTSP_TIMEOUT:-60}"
 # Consecutive watchdog ticks an instance's requested output must be reported
 # absent before we pause/kill it. A single missed wlr-randr poll (transient IPC
 # hiccup, compositor reload from a SIGHUP relayout) used to read as "HDMI
@@ -272,6 +294,14 @@ WAYLAND_PLACEMENT_VERIFY="${WAYLAND_PLACEMENT_VERIFY:-auto}"   # auto | true | f
 # first, so the default of 2 gives that correction one full tick to take
 # before falling back to a restart.
 WAYLAND_PLACEMENT_BAD_TICKS="${WAYLAND_PLACEMENT_BAD_TICKS:-2}"
+# The placement probe also answers the opposite question: does this vlc
+# instance have a window at all? A VLC whose stream never connects maps no
+# surface — the output shows bare desktop while liveness and placement (which
+# gives missing readings the benefit of the doubt) both read healthy.
+# Consecutive probe-confirmed no-window ticks, past a generous map grace,
+# before the instance is restarted. Sized so an HEVC first-keyframe wait or a
+# slow RTSP reconnect can't false-positive.
+WAYLAND_NO_WINDOW_TICKS="${WAYLAND_NO_WINDOW_TICKS:-4}"
 
 # Log rotation (in-process, copy-truncate so the tee fd stays valid)
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"     # 2 MiB
@@ -356,6 +386,34 @@ normalize_config_values() {
     echo "Warning: invalid WAYLAND_PLACEMENT_BAD_TICKS='${WAYLAND_PLACEMENT_BAD_TICKS:-}' (must be an integer >= 1; falling back to 2)" >&2
     WAYLAND_PLACEMENT_BAD_TICKS=2
   fi
+  if ! [[ "${WAYLAND_NO_WINDOW_TICKS:-4}" =~ ^[0-9]+$ ]] || [ "${WAYLAND_NO_WINDOW_TICKS:-4}" -lt 1 ]; then
+    echo "Warning: invalid WAYLAND_NO_WINDOW_TICKS='${WAYLAND_NO_WINDOW_TICKS:-}' (must be an integer >= 1; falling back to 4)" >&2
+    WAYLAND_NO_WINDOW_TICKS=4
+  fi
+  if ! [[ "${WAIT_FOR_RTSP_TIMEOUT:-60}" =~ ^[0-9]+$ ]]; then
+    echo "Warning: invalid WAIT_FOR_RTSP_TIMEOUT='${WAIT_FOR_RTSP_TIMEOUT:-}' (must be an integer >= 0; falling back to 60)" >&2
+    WAIT_FOR_RTSP_TIMEOUT=60
+  fi
+  # probe_rtsp_url does `timeout $((HEALTH_TOTAL_TIMEOUT + 4))` and the
+  # status snapshot does `HEALTH_INTERVAL * 3` — an arithmetic-expansion
+  # error is fatal in non-interactive bash even inside an if-condition or
+  # behind `|| true`, so a non-numeric value here would kill the whole
+  # watchdog at the first rtsp probe (previously it only made curl error).
+  if ! [[ "${HEALTH_TOTAL_TIMEOUT:-8}" =~ ^[0-9]+$ ]] || [ "${HEALTH_TOTAL_TIMEOUT:-8}" -lt 1 ]; then
+    echo "Warning: invalid HEALTH_TOTAL_TIMEOUT='${HEALTH_TOTAL_TIMEOUT:-}' (must be an integer >= 1; falling back to 8)" >&2
+    HEALTH_TOTAL_TIMEOUT=8
+  fi
+  if ! [[ "${HEALTH_INTERVAL:-30}" =~ ^[0-9]+$ ]] || [ "${HEALTH_INTERVAL:-30}" -lt 1 ]; then
+    echo "Warning: invalid HEALTH_INTERVAL='${HEALTH_INTERVAL:-}' (must be an integer >= 1; falling back to 30)" >&2
+    HEALTH_INTERVAL=30
+  fi
+  # Tri-state like CHROME_VIA_JSMPEG: unknown values collapse to "auto" so a
+  # typo can't silently disable the probe path.
+  case "$(printf '%s' "${HEALTH_RTSP:-auto}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on)  HEALTH_RTSP="true"  ;;
+    false|0|no|off) HEALTH_RTSP="false" ;;
+    *)              HEALTH_RTSP="auto"  ;;
+  esac
 }
 
 # main_init: orchestrates the post-config-load setup that used to live as
@@ -428,6 +486,15 @@ declare -A INSTANCE_ACTUAL_OUTPUT=()
 # INSTANCE_MISPLACED_COUNT[id]: consecutive watchdog ticks instance_placement_ok
 # has been false for this instance. Reset on a good tick or a fresh launch.
 declare -A INSTANCE_MISPLACED_COUNT=()
+# INSTANCE_WINDOW_ABSENT[id]: what the placement probe last said about this
+# vlc instance's window existing at all — "yes" (probe ran, no window),
+# "no" (probe ran, window found), "" (unknown: probe failed or hasn't run).
+# Distinct from INSTANCE_ACTUAL_OUTPUT="" which conflates "probe hiccup"
+# with "window genuinely gone"; only a successful probe may claim absence.
+declare -A INSTANCE_WINDOW_ABSENT=()
+# INSTANCE_NO_WINDOW_COUNT[id]: consecutive probe-confirmed no-window ticks
+# (see no_window_watchdog_step). Reset on window sighting or fresh launch.
+declare -A INSTANCE_NO_WINDOW_COUNT=()
 INSTANCES=()
 
 # ======================================================================
@@ -1991,8 +2058,11 @@ launch_instance() {
   # surface may still be mapping.
   INSTANCE_LAUNCHED_AT[$id]=$(date +%s)
   # A fresh launch gets a clean slate for placement verification — any prior
-  # misplaced-tick count belonged to the surface we just replaced.
+  # misplaced-tick count or window sighting belonged to the surface we just
+  # replaced.
   INSTANCE_MISPLACED_COUNT[$id]=0
+  INSTANCE_NO_WINDOW_COUNT[$id]=0
+  INSTANCE_WINDOW_ABSENT[$id]=""
   # Wayland multi-output: warp the cursor onto this instance's output so its
   # (fullscreen) window maps there (placement policy "cursor"). The cursor
   # stays put until the next launch / park, so a late-mapping HEVC surface
@@ -2302,12 +2372,33 @@ refresh_actual_placements() {
   local probe_out id title outs ok=0
   probe_out=$(wayland_probe_toplevel_outputs 2>/dev/null) && ok=1
   for id in "${INSTANCES[@]}"; do INSTANCE_ACTUAL_OUTPUT[$id]=""; done
-  [ "$ok" -eq 1 ] || return 1
+  if [ "$ok" -ne 1 ]; then
+    # Probe failure is "unknown", never evidence of absence.
+    for id in "${INSTANCES[@]}"; do INSTANCE_WINDOW_ABSENT[$id]=""; done
+    return 1
+  fi
+  # The probe succeeded, so it enumerated every toplevel the compositor
+  # has — a vlc instance whose title doesn't appear below has no window
+  # at all (its output is showing bare desktop), which is a stronger
+  # failure signal than a wrong-output reading. Presume absent, clear on
+  # sighting. A toplevel listed with outputs "-" (exists, not yet on any
+  # output) counts as present — that's a mapping-in-progress state the
+  # placement logic already tolerates.
+  for id in "${INSTANCES[@]}"; do
+    if [ "${INSTANCE_MODE[$id]:-}" = "vlc" ]; then
+      INSTANCE_WINDOW_ABSENT[$id]="yes"
+    else
+      INSTANCE_WINDOW_ABSENT[$id]=""
+    fi
+  done
   while IFS=$'\t' read -r title outs; do
     [ -n "$title" ] || continue
     for id in "${INSTANCES[@]}"; do
       [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || continue
-      [ "${INSTANCE_CLASS[$id]:-}" = "$title" ] && INSTANCE_ACTUAL_OUTPUT[$id]="$outs"
+      if [ "${INSTANCE_CLASS[$id]:-}" = "$title" ]; then
+        INSTANCE_ACTUAL_OUTPUT[$id]="$outs"
+        INSTANCE_WINDOW_ABSENT[$id]="no"
+      fi
     done
   done <<< "$probe_out"
   return 0
@@ -2371,6 +2462,108 @@ placement_watchdog_step() {
   return 1
 }
 
+# no_window_watchdog_step: the placement probe's second verdict. Placement
+# verification asks "is the window on the right output?"; this asks "is
+# there a window at all?". A VLC whose stream is dead at the source stays
+# alive in --loop retry forever without mapping a surface, so process
+# liveness, placement (benefit of the doubt on a missing reading) and the
+# stall hash (never armed without a first frame — and the desktop clock
+# keeps changing the hash anyway) all read healthy while the output shows
+# wallpaper. Restart once the probe has confirmed "no window" for
+# WAYLAND_NO_WINDOW_TICKS consecutive ticks past a generous map grace —
+# the relaunch re-runs the full launch-time routing, and if the source is
+# down the rtsp health probe documents that in the log meanwhile.
+#
+# Returns 0 when the caller should continue this tick's remaining checks
+# and 1 when the instance was restarted (skip the rest).
+no_window_watchdog_step() {
+  local id=$1 now=$2
+  wayland_placement_verify_enabled || return 0
+  [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || return 0
+  if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" != "yes" ]; then
+    # Present or unknown both reset the streak — only an unbroken run of
+    # probe-confirmed absences may restart a feed.
+    INSTANCE_NO_WINDOW_COUNT[$id]=0
+    return 0
+  fi
+  # Map grace: WAYLAND_MAP_TIMEOUT covers the launch-time wait, plus one
+  # tick's slack for a late HEVC keyframe / slow RTSP connect.
+  [ "$((now - ${INSTANCE_LAUNCHED_AT[$id]:-0}))" -ge "$(( ${WAYLAND_MAP_TIMEOUT:-25} + 35 ))" ] || return 0
+  INSTANCE_NO_WINDOW_COUNT[$id]=$(( ${INSTANCE_NO_WINDOW_COUNT[$id]:-0} + 1 ))
+  log_instance "$id" "no window mapped on any output (${INSTANCE_NO_WINDOW_COUNT[$id]}/${WAYLAND_NO_WINDOW_TICKS:-4}) — output '${INSTANCE_OUTPUT[$id]:-?}' is showing the desktop"
+  if [ "${INSTANCE_NO_WINDOW_COUNT[$id]}" -ge "${WAYLAND_NO_WINDOW_TICKS:-4}" ]; then
+    log_instance "$id" "still no window — stream dead or player wedged; restarting"
+    INSTANCE_NO_WINDOW_COUNT[$id]=0
+    record_restart_instance "$id"
+    return 1
+  fi
+  return 0
+}
+
+# instance_runtime_verdict: one word for what the watchdog currently
+# believes about an instance, most-visible symptom first — the word
+# --status prints so an operator sees "no-window" or "source-unreachable",
+# not "active (running)", while a screen is actually showing wallpaper.
+# Counter-based verdicts only flip once a counter reaches half its restart
+# threshold: a single-tick blip (one flaky probe, one static frame on an
+# idle camera that legitimately stalls for minutes) must not flag a
+# healthy feed — the raw counters are printed alongside either way.
+instance_runtime_verdict() {
+  local id=$1
+  if [ "${INSTANCE_PAUSED[$id]:-no}" = "yes" ]; then printf 'output-disconnected'; return; fi
+  if ! process_alive "${INSTANCE_PID[$id]:-}"; then printf 'process-down'; return; fi
+  if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" = "yes" ]; then printf 'no-window'; return; fi
+  if [ "$(( ${INSTANCE_FAIL_COUNT[$id]:-0} * 2 ))" -ge "${HEALTH_RETRIES:-6}" ]; then printf 'source-unreachable'; return; fi
+  if ! instance_placement_ok "$id"; then printf 'wrong-output'; return; fi
+  local sth="${INSTANCE_STALL_THRESHOLD[$id]:-${STALL_RETRIES:-3}}"
+  if [ "$(( ${INSTANCE_STALL_COUNT[$id]:-0} * 2 ))" -ge "$sth" ]; then printf 'stalling'; return; fi
+  if [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then printf 'waiting-for-target'; return; fi
+  printf 'healthy'
+}
+
+# write_runtime_state: one shell-parseable snapshot per watchdog tick so
+# --status can report what the watchdog actually sees instead of only
+# config + systemd uptime (which read "all fine" straight through a
+# 13-hour dead-source outage with the desktop on screen). Atomic
+# tmp+rename; consumed read-only by status_self.
+write_runtime_state() {
+  local tmp id window
+  tmp="${STATE_FILE}.tmp.$$"
+  {
+    printf 'STATE_TIME=%s\n' "$(date +%s)"
+    printf 'STATE_VERSION=%s\n' "$SCRIPT_VERSION"
+    printf 'STATE_IDS=%s\n' "${INSTANCES[*]}"
+    for id in "${INSTANCES[@]}"; do
+      case "${INSTANCE_WINDOW_ABSENT[$id]:-}" in
+        yes) window="absent" ;;
+        no)  window="mapped" ;;
+        *)   window="unknown" ;;
+      esac
+      printf 'STATE_%s_MODE=%s\n' "$id" "${INSTANCE_MODE[$id]:-}"
+      printf 'STATE_%s_TARGET=%s\n' "$id" "${INSTANCE_OUTPUT[$id]:-}"
+      printf 'STATE_%s_ACTUAL=%s\n' "$id" "${INSTANCE_ACTUAL_OUTPUT[$id]:-unknown}"
+      printf 'STATE_%s_WINDOW=%s\n' "$id" "$window"
+      printf 'STATE_%s_HEALTH_FAILS=%s\n' "$id" "${INSTANCE_FAIL_COUNT[$id]:-0}"
+      printf 'STATE_%s_STALL=%s\n' "$id" "${INSTANCE_STALL_COUNT[$id]:-0}"
+      printf 'STATE_%s_VERDICT=%s\n' "$id" "$(instance_runtime_verdict "$id")"
+    done
+  } >"$tmp" 2>/dev/null || { rm -f "$tmp"; _warn_runtime_state_once; return 1; }
+  mv -f "$tmp" "$STATE_FILE" 2>/dev/null || { rm -f "$tmp"; _warn_runtime_state_once; return 1; }
+  STATE_WRITE_WARNED=""
+}
+
+# One log line per failure streak, not per tick — but never fully silent:
+# a snapshot that stops updating means --status shows STALE (or stale
+# verdicts) with no clue why. Typical cause: a leftover root-owned state
+# file from a manual `sudo kiosk-monitor --run` that the service user
+# cannot replace in sticky /dev/shm — the operator must remove it.
+STATE_WRITE_WARNED=""
+_warn_runtime_state_once() {
+  [ -n "$STATE_WRITE_WARNED" ] && return 0
+  STATE_WRITE_WARNED=1
+  log "Warning: cannot write runtime snapshot $STATE_FILE — --status will show stale/missing runtime health. If a stale copy owned by another user exists (e.g. from a manual root --run), delete it."
+}
+
 stop_instance() {
   local id=$1
   local pid="${INSTANCE_PID[$id]:-}"
@@ -2391,12 +2584,52 @@ stop_instance() {
 # ======================================================================
 # Health & freeze detection
 # ======================================================================
+
+# vlc_rtsp_health_enabled: should vlc rtsp:// URLs get a real probe?
+# HEALTH_RTSP=false opts out; true/auto need ffprobe on PATH (true without
+# ffprobe degrades to disabled rather than failing every check).
+vlc_rtsp_health_enabled() {
+  [ "${HEALTH_RTSP:-auto}" != "false" ] || return 1
+  command -v ffprobe >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# probe_rtsp_url: one real RTSP round-trip via ffprobe. Success requires the
+# server to accept the session AND deliver stream metadata — a server that
+# accepts TCP but never produces a stream (Frigate birdseye restream whose
+# backend died: the go2rtc exec producer starts, starves, times out) fails
+# this while a port-knock "check" would call it healthy. No ffmpeg-side
+# socket-timeout flag — the option's name/units changed across ffmpeg
+# releases and a wrong flag reads as probe failure; the outer `timeout`
+# bounds the whole attempt instead.
+probe_rtsp_url() {
+  local url=$1
+  local total="${HEALTH_TOTAL_TIMEOUT:-8}"
+  command -v ffprobe >/dev/null 2>&1 || return 0
+  timeout "$((total + 4))" ffprobe -v quiet -rtsp_transport tcp \
+    -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 \
+    "$url" >/dev/null 2>&1
+}
+
 health_check_instance() {
   local id=$1
-  # VLC streams often don't answer HEAD/GET sanely (GCS returns 403, RTSP has
-  # no HTTP at all), so rely on process liveness and frame-freeze for vlc.
-  [ "${INSTANCE_MODE[$id]}" = "vlc" ] && return 0
   local url="${INSTANCE_URL[$id]}"
+  if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then
+    # http(s) sources for vlc keep the historic no-probe behaviour (GCS
+    # returns 403 to HEAD, playlists 404 mid-rotation) — process liveness
+    # and frame-freeze cover those. rtsp:// gets a real probe: VLC --loop
+    # never exits on a dead stream and maps no window, so nothing else in
+    # the watchdog can see the outage.
+    case "$url" in
+      rtsp://*|rtsps://*)
+        vlc_rtsp_health_enabled || return 0
+        probe_rtsp_url "$url" && return 0
+        log_instance "$id" "RTSP probe failed for $url"
+        return 1
+        ;;
+      *) return 0 ;;
+    esac
+  fi
   case "$url" in
     http://*|https://*) ;;
     *) return 0 ;;
@@ -2420,11 +2653,33 @@ health_check_instance() {
 
 wait_for_url_ready_instance() {
   local id=$1
-  [ "${INSTANCE_MODE[$id]}" = "vlc" ] && return 0
   local url="${INSTANCE_URL[$id]}"
-  case "$url" in http://*|https://*) ;; *) return 0 ;; esac
   local timeout="${WAIT_FOR_URL_TIMEOUT:-0}"
-  local waited=0
+  if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then
+    # Only rtsp:// gets a startup gate for vlc — http(s) has no reliable
+    # probe here (see health_check_instance) and would block forever on a
+    # 403-to-HEAD source with the timeout=0 default.
+    case "$url" in
+      rtsp://*|rtsps://*) vlc_rtsp_health_enabled || return 0 ;;
+      *) return 0 ;;
+    esac
+    # WAIT_FOR_RTSP_TIMEOUT=0 disables the gate outright — it must never
+    # mean "wait forever": an unbounded wait would hold every later
+    # instance's launch hostage to one dead stream (dual-VLC: the working
+    # camera stays on the desktop because the other source's server is
+    # down). Otherwise cap the rtsp gate; from launch on, VLC's own retry
+    # loop + the per-tick probe own the outage.
+    [ "${WAIT_FOR_RTSP_TIMEOUT:-60}" -gt 0 ] || return 0
+    if [ "$timeout" -le 0 ] || [ "$timeout" -gt "${WAIT_FOR_RTSP_TIMEOUT:-60}" ]; then
+      timeout="${WAIT_FOR_RTSP_TIMEOUT:-60}"
+    fi
+  else
+    case "$url" in http://*|https://*) ;; *) return 0 ;; esac
+  fi
+  # Wall-clock deadline, not iteration count — one rtsp probe can eat ~12s,
+  # so counting sleeps would stretch a "60s" cap toward 13 minutes.
+  local start now
+  start=$(date +%s)
   while true; do
     if health_check_instance "$id"; then
       log_instance "$id" "Target $url reachable — continuing."
@@ -2432,8 +2687,8 @@ wait_for_url_ready_instance() {
     fi
     log_instance "$id" "target $url still down…"
     sleep 1
-    waited=$((waited + 1))
-    if [ "$timeout" -gt 0 ] && [ "$waited" -ge "$timeout" ]; then
+    now=$(date +%s)
+    if [ "$timeout" -gt 0 ] && [ "$((now - start))" -ge "$timeout" ]; then
       log_instance "$id" "Health check still failing after ${timeout}s — continuing anyway."
       return 1
     fi
@@ -2623,6 +2878,8 @@ setup_instances() {
     INSTANCE_PAUSED[$id]="no"
     INSTANCE_OUTPUT_MISS[$id]=0
     INSTANCE_ON_WAITING_PAGE[$id]="no"
+    INSTANCE_WINDOW_ABSENT[$id]=""
+    INSTANCE_NO_WINDOW_COUNT[$id]=0
     # Window identifier used by launch flags and labwc window rules
     INSTANCE_CLASS[$id]="kiosk-monitor-${INSTANCE_MODE[$id]}-$id"
     case "${INSTANCE_MODE[$id]}" in
@@ -3298,6 +3555,8 @@ EOF
     emit_config_line STALL_RETRIES "${STALL_RETRIES:-3}"
     emit_config_line VLC_STALL_RETRIES "${VLC_STALL_RETRIES:-6}"
     emit_config_line HEALTH_RETRIES "${HEALTH_RETRIES:-6}"
+    emit_config_line HEALTH_RTSP "${HEALTH_RTSP:-auto}"
+    emit_config_line WAIT_FOR_RTSP_TIMEOUT "${WAIT_FOR_RTSP_TIMEOUT:-60}"
     emit_config_line RESTART_WINDOW "${RESTART_WINDOW:-600}"
     emit_config_line MAX_RESTARTS "${MAX_RESTARTS:-10}"
     emit_config_line CLEAN_RESET "${CLEAN_RESET:-600}"
@@ -3309,6 +3568,7 @@ EOF
     emit_config_line WAYLAND_MAP_TIMEOUT "${WAYLAND_MAP_TIMEOUT:-25}"
     emit_config_line WAYLAND_PLACEMENT_VERIFY "${WAYLAND_PLACEMENT_VERIFY:-auto}"
     emit_config_line WAYLAND_PLACEMENT_BAD_TICKS "${WAYLAND_PLACEMENT_BAD_TICKS:-2}"
+    emit_config_line WAYLAND_NO_WINDOW_TICKS "${WAYLAND_NO_WINDOW_TICKS:-4}"
     emit_config_line FRIGATE_BIRDSEYE_AUTO_FILL "${FRIGATE_BIRDSEYE_AUTO_FILL:-false}"
     emit_config_line FRIGATE_BIRDSEYE_WIDTH  "${FRIGATE_BIRDSEYE_WIDTH:-}"
     emit_config_line FRIGATE_BIRDSEYE_HEIGHT "${FRIGATE_BIRDSEYE_HEIGHT:-}"
@@ -4687,10 +4947,59 @@ status_self() {
     lsize=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
     printf '\nLog file:   %s (%s bytes; cap %s)\n' "$LOG" "$lsize" "${LOG_MAX_BYTES:-2097152}"
   fi
+  status_runtime_health
   echo
   if command -v systemctl >/dev/null 2>&1; then
     systemctl status kiosk-monitor.service --no-pager 2>/dev/null || true
   fi
+}
+
+# _state_get: one key from the runtime snapshot. Parsed with awk rather
+# than sourced — status may run as root and the snapshot lives in a
+# world-writable tmpfs directory; treating it as data, not shell, keeps
+# that boundary clean. Never fails: the snapshot can be deleted between
+# the caller's -f check and this read (watchdog exiting), and under
+# set -e a non-zero awk would abort --status mid-output.
+_state_get() {
+  awk -F= -v k="$1" '$1==k{print $2; exit}' "$2" 2>/dev/null || true
+}
+
+# status_runtime_health: the watchdog's own per-tick snapshot (see
+# write_runtime_state), so --status reflects what is actually on the
+# screens.
+status_runtime_health() {
+  local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
+  printf '\nRuntime health:\n'
+  if [ ! -f "$sf" ]; then
+    printf '  (no watchdog snapshot at %s — service not running, or pre-6.14 version)\n' "$sf"
+    return 0
+  fi
+  local st_time st_ids now age id verdict window target actual fails stall mode marker
+  st_time=$(_state_get "STATE_TIME" "$sf")
+  st_ids=$(_state_get "STATE_IDS" "$sf")
+  [[ "$st_time" =~ ^[0-9]+$ ]] || st_time=0
+  now=$(date +%s)
+  age=$((now - st_time))
+  if [ "$age" -gt "$(( ${HEALTH_INTERVAL:-30} * 3 ))" ] || [ "$age" -lt 0 ]; then
+    printf '  snapshot is STALE (%ss old — watchdog stopped updating it)\n' "$age"
+  else
+    printf '  snapshot age: %ss\n' "$age"
+  fi
+  for id in $st_ids; do
+    mode=$(_state_get "STATE_${id}_MODE" "$sf")
+    verdict=$(_state_get "STATE_${id}_VERDICT" "$sf")
+    window=$(_state_get "STATE_${id}_WINDOW" "$sf")
+    target=$(_state_get "STATE_${id}_TARGET" "$sf")
+    actual=$(_state_get "STATE_${id}_ACTUAL" "$sf")
+    fails=$(_state_get "STATE_${id}_HEALTH_FAILS" "$sf")
+    stall=$(_state_get "STATE_${id}_STALL" "$sf")
+    marker='ok'
+    [ "${verdict:-healthy}" != "healthy" ] && marker='!!'
+    printf '  [%s] Instance %s (%s @ %s): %s — window %s on %s, health-fails %s, stall %s\n' \
+      "$marker" "$id" "${mode:-?}" "${target:-auto}" "${verdict:-unknown}" \
+      "${window:-unknown}" "${actual:-unknown}" "${fails:-0}" "${stall:-0}"
+  done
+  return 0
 }
 
 _doctor_check_config_file() {
@@ -5008,6 +5317,32 @@ _doctor_discover_for_vlc_urls() {
     printf '\nDiscovering go2rtc streams at %s …\n' "$url"
     if ! discover_frigate_streams "$url"; then
       printf '  (could not auto-discover — open %s in a browser to confirm Frigate / go2rtc is reachable)\n' "$url"
+    fi
+  done
+}
+
+# Probe each vlc instance's rtsp:// source for real (same probe the
+# watchdog runs). An unreachable stream here is exactly the state that
+# used to sit undetected with the desktop on screen, so the doctor calls
+# it an error, not a warning.
+_doctor_check_vlc_rtsp_streams() {
+  local id url
+  for id in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || continue
+    url="${INSTANCE_URL[$id]:-}"
+    case "$url" in rtsp://*|rtsps://*) ;; *) continue ;; esac
+    if ! vlc_rtsp_health_enabled; then
+      if [ "${HEALTH_RTSP:-auto}" = "false" ]; then
+        doctor_warn "instance $id: rtsp health probing disabled (HEALTH_RTSP=false)"
+      else
+        doctor_warn "instance $id: rtsp health probing unavailable (ffprobe not installed)"
+      fi
+      continue
+    fi
+    if probe_rtsp_url "$url"; then
+      doctor_ok "instance $id: rtsp stream answers ($url)"
+    else
+      doctor_error "instance $id: rtsp stream unreachable or delivers no video ($url) — the watchdog will report source-unreachable"
     fi
   done
 }
@@ -5442,6 +5777,7 @@ doctor_self() {
   refresh_outputs >/dev/null 2>&1 || true
   _doctor_check_outputs_and_mapping
   _doctor_check_chrome_birdseye_strategy
+  _doctor_check_vlc_rtsp_streams
 
   printf '\nDoctor summary: %s error(s), %s warning(s)\n' "$errors" "$warnings"
   [ "$errors" -eq 0 ]
@@ -5748,6 +6084,9 @@ cleanup() {
     wait "$PROFILE_SYNC_PID" 2>/dev/null || true
   fi
   sync_profile_persist true
+  # A stale snapshot outliving the watchdog would let --status report
+  # last-known health as current; remove it so status says "not running".
+  rm -f "$STATE_FILE" 2>/dev/null || true
   flock -u 200 2>/dev/null || true
   exec 200>&- 2>/dev/null || true
   log "==== STOP kiosk-monitor ===="
@@ -5775,6 +6114,7 @@ fi
 
 # --- initial launch ---
 relaunch_all_instances
+write_runtime_state || true
 
 # --- main watchdog loop ---
 
@@ -5803,8 +6143,14 @@ while true; do
   fi
   # Ground-truth placement once per tick (shared by every instance below)
   # rather than re-probing per instance — one compositor round-trip covers
-  # both windows.
-  if wayland_placement_verify_enabled && [ "${#INSTANCES[@]}" -ge 2 ]; then
+  # every window. Runs for single-instance setups too (misplacement needs
+  # two instances to matter, but "no window at all" doesn't) — yet only
+  # when a vlc instance exists: the probe tracks nothing for chrome.
+  _any_vlc=false
+  for _vid in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_MODE[$_vid]:-}" = "vlc" ] && { _any_vlc=true; break; }
+  done
+  if [ "$_any_vlc" = true ] && wayland_placement_verify_enabled; then
     refresh_actual_placements || true
   fi
   for id in "${INSTANCES[@]}"; do
@@ -5862,6 +6208,14 @@ while true; do
       continue
     fi
 
+    # 1.6. No window at all (probe-confirmed) — the "desktop showing
+    #      through" state that placement verification's benefit-of-the-
+    #      doubt can't call out. Non-zero means the instance was
+    #      restarted this tick; skip its remaining checks.
+    if ! no_window_watchdog_step "$id" "$now"; then
+      continue
+    fi
+
     # 2. for chrome, prune stray browsers and resolve main PID if needed
     if [ "${INSTANCE_MODE[$id]}" = "chrome" ]; then
       mapfile -t actives < <(pgrep -u "$GUI_USER" -f -- "${INSTANCE_MATCH[$id]}" 2>/dev/null || true)
@@ -5897,6 +6251,23 @@ while true; do
         debug_instance "$id" "URL still unreachable; waiting page is in charge"
       else
         case "${INSTANCE_URL[$id]}" in
+          rtsp://*|rtsps://*)
+            # Corroborate before counting: the probe opens its own RTSP
+            # session with tcp transport, so a session-capped camera or a
+            # deliberately-UDP source can fail the probe forever while VLC
+            # plays fine. A window confirmed mapped means frames are (or
+            # were) rendering — don't let probe failures alone restart a
+            # visibly working feed. A truly dead source has no window, so
+            # this costs the real-outage path nothing. (On X11 / without
+            # the placement probe there is no window reading and failures
+            # count unconditionally.)
+            if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" = "no" ]; then
+              debug_instance "$id" "rtsp probe failed but window is mapped — not counting (probe/source transport mismatch?)"
+            else
+              INSTANCE_FAIL_COUNT[$id]=$((INSTANCE_FAIL_COUNT[$id] + 1))
+              log_instance "$id" "health failed ${INSTANCE_FAIL_COUNT[$id]}/${HEALTH_RETRIES}"
+            fi
+            ;;
           http://*|https://*)
             INSTANCE_FAIL_COUNT[$id]=$((INSTANCE_FAIL_COUNT[$id] + 1))
             log_instance "$id" "health failed ${INSTANCE_FAIL_COUNT[$id]}/${HEALTH_RETRIES}"
@@ -5978,6 +6349,7 @@ while true; do
       continue
     fi
   done
+  write_runtime_state || true
   # SIGHUP delivered during sleep makes sleep exit non-zero; swallow it so
   # `set -e` doesn't treat the interrupted wait as a hard error.
   sleep "$HEALTH_INTERVAL" || true

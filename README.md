@@ -154,7 +154,8 @@ VLC (`MODE=vlc`):
 | `HEALTH_INTERVAL`       | Watchdog loop interval (seconds)                                | `30` |
 | `HEALTH_CONNECT_TIMEOUT`| curl connect timeout per probe (seconds)                        | `3` |
 | `HEALTH_TOTAL_TIMEOUT`  | curl max time per probe (seconds)                               | `8` |
-| `HEALTH_RETRIES`        | Consecutive failed http probes before restart                   | `6` |
+| `HEALTH_RETRIES`        | Consecutive failed health probes before restart                 | `6` |
+| `HEALTH_RTSP`           | Probe VLC `rtsp://` sources with ffprobe every tick — catches a stream dead at the server that VLC's `--loop` retries forever with no window mapped (`auto`/`true`/`false`; auto = when ffprobe is installed). Probe failures are not counted while the window is confirmed mapped, so a session-capped or UDP-only source can't restart a visibly working feed | `auto` |
 | `STALL_RETRIES`         | Identical-frame hashes before restart (Chromium)                | `3` |
 | `VLC_STALL_RETRIES`     | Identical-frame hashes before restart (VLC)                     | `20` |
 | `OUTPUT_MISS_GRACE`     | Consecutive missed display polls before pausing an instance     | `3` |
@@ -165,6 +166,7 @@ VLC (`MODE=vlc`):
 | `WAYLAND_MAP_TIMEOUT` | Max seconds to wait for a Wayland window to map before launching the next instance | `25` |
 | `WAYLAND_PLACEMENT_VERIFY` | Ground-truth each VLC instance's actual output via the compositor's wlr-foreign-toplevel protocol and restart one confirmed stuck on the wrong screen (`auto`/`true`/`false`) | `auto` |
 | `WAYLAND_PLACEMENT_BAD_TICKS` | Consecutive ticks an instance must be confirmed on the wrong output before restarting it | `2` |
+| `WAYLAND_NO_WINDOW_TICKS` | Consecutive ticks the placement probe must confirm a VLC instance has **no window on any output** (the screen is showing bare desktop) before restarting it | `4` |
 | `SCREEN_DELAY`          | Seconds of runtime before freeze checks begin                   | `120` |
 | `SCREEN_SAMPLE_MODE`    | `sample` (top-left 50%) or `full` frame                         | `sample` |
 | `SCREEN_SAMPLE_BYTES`   | Byte-sampling fallback when image parsing fails                 | `524288` |
@@ -181,8 +183,9 @@ VLC (`MODE=vlc`):
 | `SESSION_READY_DELAY`    | Extra seconds to pause after session is up                                   | `0` |
 | `SESSION_READY_CMD`      | Optional command to poll until it returns 0                                  | *(unset)* |
 | `SESSION_READY_TIMEOUT`  | Max seconds to wait for `SESSION_READY_CMD` (0 = forever)                    | `0` |
-| `WAIT_FOR_URL`           | `true` uses the Chromium waiting page and blocks VLC http/https starts until the URL responds | `true` |
-| `WAIT_FOR_URL_TIMEOUT`   | Seconds to wait for VLC's initial URL probe (0 = forever)                    | `0` |
+| `WAIT_FOR_URL`           | `true` uses the Chromium waiting page and gates VLC `rtsp://` starts on a real stream probe | `true` |
+| `WAIT_FOR_URL_TIMEOUT`   | Seconds to wait for VLC's initial URL probe (0 = forever for http)           | `0` |
+| `WAIT_FOR_RTSP_TIMEOUT`  | Cap on the VLC `rtsp://` startup gate so one dead stream can't block the other instance's launch (`0` disables the gate — never "wait forever") | `60` |
 | `CHROME_LAUNCH_DELAY`    | Seconds to sleep between spawning Chromium and resolving its main PID        | `3` |
 | `CHROME_READY_DELAY`     | Seconds to sleep before looking up the main-browser PID                      | `2` |
 | `VLC_LAUNCH_DELAY`       | Seconds to sleep between spawning VLC and resolving its PID                  | `3` |
