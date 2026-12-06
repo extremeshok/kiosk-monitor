@@ -195,6 +195,26 @@ REMOTE_CONFIG_AUTH_FILE=""            # optional 0600 file with HTTP header line
 REMOTE_CONFIG_SHA256=""               # optional pinned 64-hex SHA256 digest of the remote payload
 REMOTE_CONFIG_ALLOW_INSECURE_HTTP=false # true = allow plain http:// remote config URL (default: HTTPS-only)
 
+# ---- Home Assistant / MQTT auto-discovery & remote control (local-only) --
+# Pure Python 3 stdlib MQTT 3.1.1 bridge (zero pip/apt dependencies). Leave
+# MQTT_HOST blank to disable completely (no background process or sockets).
+# Exposes status/memory sensors, display power switch (wlopm/DPMS), restart
+# and next-slide buttons, plus live camera/URL popup navigation over loopback
+# CDP (cmd/navigate accepts a URL or {"instance":1,"url":"...","duration":60}).
+MQTT_HOST=""                          # MQTT broker hostname/IP (blank = disabled)
+MQTT_PORT="1883"                      # 1883 plain, or 8883 automatically when MQTT_TLS=true
+MQTT_TLS=false                        # true = connect over TLS
+MQTT_TLS_INSECURE=false               # true = skip TLS cert verification for self-signed LAN brokers
+MQTT_USER=""                          # optional broker username
+MQTT_PASSWORD=""                      # if set here, keep this file mode 0640 root:<GUI_USER> — or use MQTT_PASSWORD_FILE
+MQTT_PASSWORD_FILE=""                 # 0600 file containing raw password or MQTT_USER=... / MQTT_PASSWORD=...
+MQTT_TOPIC_PREFIX="kiosk-monitor"     # base MQTT topic prefix [A-Za-z0-9/_-]
+MQTT_DISCOVERY_PREFIX="homeassistant" # Home Assistant MQTT discovery prefix (blank disables auto-discovery)
+MQTT_NODE_ID=""                       # device id [A-Za-z0-9_-] (blank = sanitized hostname -s)
+MQTT_ALLOW_COMMANDS=true              # false = read-only telemetry sensors (ignores cmd/#)
+MQTT_ALLOW_NAVIGATE=true              # false = disables remote cmd/navigate while keeping display/restart/next
+MQTT_NAVIGATE_ALLOWED_HOSTS=""        # optional comma-separated host allowlist (e.g. "frigate.local,192.168.1.50")
+
 # ---- Logging & Paths -----------------------------------------------------
 DEBUG=false
 LOG_MAX_BYTES=2097152           # copy-truncate /dev/shm/kiosk.log (and VLC logs) above N bytes

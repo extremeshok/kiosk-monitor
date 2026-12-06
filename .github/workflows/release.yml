@@ -30,6 +30,7 @@ jobs:
           bash -n kiosk-monitor.conf.sample
           bash -n kiosk-monitor.bash-completion
           bash -n docs/media/record-tui.sh
+          bash -n packaging/build-deb.sh
           for f in tests/*.sh; do
             [[ -f "$f" ]] && bash -n "$f"
           done
@@ -37,7 +38,7 @@ jobs:
       - name: ShellCheck
         run: |
           shellcheck -x -S warning kiosk-monitor.sh
-          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh
+          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh packaging/build-deb.sh
           shellcheck -x -S warning tests/*.sh
 
       - name: Embedded Python syntax check
@@ -94,6 +95,16 @@ jobs:
       - name: Run bash test harness
         run: tests/run.sh
 
+      - name: Dry-run .deb package build
+        run: |
+          deb_dir=$(mktemp -d)
+          ./packaging/build-deb.sh --out-dir "$deb_dir"
+          deb_file=$(find "$deb_dir" -maxdepth 1 -name 'kiosk-monitor_*_all.deb' | head -n 1)
+          test -f "$deb_file"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          rm -rf "$deb_dir"
+
   release-assets:
     name: Build + attach release assets
     needs: verify
@@ -139,6 +150,9 @@ jobs:
           cp kiosk-monitor.service "dist/kiosk-monitor-${REF_NAME}.service"
           cp kiosk-monitor.bash-completion "dist/kiosk-monitor-${REF_NAME}.bash-completion"
           chmod 0755 "dist/kiosk-monitor-${REF_NAME}.sh"
+          ./packaging/build-deb.sh --version "${REF_NAME#v}" --output "dist/kiosk-monitor-${REF_NAME}-all.deb"
+          dpkg-deb --info "dist/kiosk-monitor-${REF_NAME}-all.deb"
+          dpkg-deb --contents "dist/kiosk-monitor-${REF_NAME}-all.deb"
           (
             cd dist
             sha256sum \
@@ -146,6 +160,7 @@ jobs:
               "kiosk-monitor-${REF_NAME}.conf.sample" \
               "kiosk-monitor-${REF_NAME}.service" \
               "kiosk-monitor-${REF_NAME}.bash-completion" \
+              "kiosk-monitor-${REF_NAME}-all.deb" \
               > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
@@ -181,4 +196,5 @@ jobs:
             dist/kiosk-monitor-${{ github.ref_name }}.conf.sample
             dist/kiosk-monitor-${{ github.ref_name }}.service
             dist/kiosk-monitor-${{ github.ref_name }}.bash-completion
+            dist/kiosk-monitor-${{ github.ref_name }}-all.deb
             dist/SHA256SUMS

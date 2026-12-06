@@ -4,6 +4,99 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.17.0] — 2026-12-06
+
+### Added
+
+- **Home Assistant MQTT Auto-Discovery & Remote Control (`MQTT_*`)**:
+  - Added a built-in pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra
+    `pip`/`apt` dependencies; completely disabled with no background process
+    or sockets when `MQTT_HOST` is blank) with 13 local-only configuration
+    knobs: `MQTT_HOST`, `MQTT_PORT` (defaults to `1883`, auto-switching to
+    `8883` when `MQTT_TLS=true` and unset/default), `MQTT_TLS`,
+    `MQTT_TLS_INSECURE`, `MQTT_USER`, `MQTT_PASSWORD`, `MQTT_PASSWORD_FILE`
+    (supports both raw password files and `MQTT_USER=`/`MQTT_PASSWORD=`
+    key-value format), `MQTT_TOPIC_PREFIX`, `MQTT_DISCOVERY_PREFIX` (default
+    `homeassistant`; blank disables auto-discovery), `MQTT_NODE_ID` (defaults
+    to sanitized `hostname -s`), `MQTT_ALLOW_COMMANDS`, `MQTT_ALLOW_NAVIGATE`,
+    and `MQTT_NAVIGATE_ALLOWED_HOSTS`.
+  - Publishes retained Home Assistant MQTT Auto-Discovery payloads under
+    device `kiosk-monitor (<node_id>)` with LWT `availability`
+    (`online`/`offline`): per-display Status and Memory (`MiB`) sensors, a
+    Display Power switch (`wlopm` on Wayland, `xset dpms` on X11, cooperating
+    cleanly with `DISPLAY_OFF_AT`/`DISPLAY_ON_AT` schedule boundaries without
+    false freeze/disconnect alarms), Restart Display 1/2 buttons, and Next
+    Slide 1/2 buttons when `URL_LIST`/`URL_LIST_2` is configured.
+  - Added remote `cmd/navigate` support over loopback-only Chrome DevTools
+    Protocol (accepting either a plain `http(s)://` URL or JSON
+    `{"instance", "url", "duration"}`, clamped `0..86400` s) for doorbell and
+    person-detection live camera popups with automatic return to the previous
+    dashboard URL (preserving the original return URL across overlapping timed
+    popups).
+  - Added `SIGUSR1` interruptible watchdog wakeup for sub-second MQTT command
+    execution, `mqtt` telemetry in `--status` and `--status --json`,
+    `_doctor_check_mqtt` (TCP/TLS broker reachability, `MQTT_PASSWORD_FILE`
+    permissions, inline password permission warning, and Wayland `wlopm`
+    check) in `--doctor`, and a **Home Assistant / MQTT** TUI submenu in
+    `sudo kiosk-monitor` (plus optional MQTT prompts in the Home Assistant
+    Quick-Start preset).
+- **Interactive GitHub Pages Config & Install Builder (`https://extremeshok.github.io/kiosk-monitor/`)**:
+  - Added a self-contained static site (`site/index.html`, `site/sitemap.xml`,
+    `site/robots.txt`) deployed via `.github/workflows/pages.yml` with all 10
+    one-click presets (including automatic UniFi Protect
+    `rtsps://:7441/?enableSrtp` to `rtsp://:7447/` conversion), single/dual
+    HDMI controls, Frigate NVR helpers, Home Assistant MQTT settings, and
+    Fleet Remote Config — generating ready-to-copy `curl | sudo bash`
+    commands, `.deb` install commands, `/etc/kiosk-monitor/kiosk-monitor.conf`,
+    and Raspberry Pi Imager `cloud-init` `user-data`.
+- **Debian / Raspberry Pi OS `.deb` Package & Man Page**:
+  - Added `packaging/build-deb.sh` and `packaging/kiosk-monitor.1` (installed
+    to `/usr/share/man/man1/kiosk-monitor.1.gz`) producing `Architecture: all`
+    `.deb` packages with `/usr/local/bin/kiosk-monitor`,
+    `/etc/kiosk-monitor/kiosk-monitor.conf.sample`,
+    `/etc/bash_completion.d/kiosk-monitor`, docs, and safe
+    `postinst`/`prerm`/`postrm` maintainer scripts that preserve user
+    configuration until `purge`.
+  - Updated `.github/workflows/release.yml` and `.github/workflows/shellcheck.yml`
+    to lint `packaging/build-deb.sh`, verify `.deb` builds in CI, include
+    `kiosk-monitor-<tag>-all.deb` in `SHA256SUMS`, and attach it to GitHub
+    Releases.
+- **Zero-SSH Raspberry Pi Imager & `cloud-init` Provisioning Guide**:
+  - Added [`docs/cloud-init.md`](docs/cloud-init.md) covering Raspberry Pi OS
+    trixie NoCloud `user-data` merging, pinned `.deb` vs. upstream installs,
+    Desktop Autologin (`B4`), standalone Wi-Fi `network-config`, and four
+    ready-to-paste templates (Frigate NVR + authenticated HTTPS `:8971`, Home
+    Assistant wall panel, Dual-HDMI RTSP wall, and `{hostname}` Fleet Remote
+    Config).
+- **Documentation & Tests**:
+  - Updated [`README.md`](README.md) and
+    [`docs/home-assistant-guide.md`](docs/home-assistant-guide.md) (promoting
+    zero-YAML Home Assistant MQTT Auto-Discovery with ready-to-paste motion
+    display-power and doorbell live-camera popup automations) and added
+    offline MQTT test coverage (`tests/test_mqtt.sh`).
+
+### Security
+
+- **Hard-denied `MQTT_*` keys in remote fleet config**: All 13 `MQTT_*`
+  variables are local-only and rejected by `_parse_remote_config()`,
+  preventing remote config payloads from redirecting broker connections or
+  enabling remote commands/navigation.
+- **Unprivileged MQTT bridge & `0600` credential handoff**: The MQTT bridge
+  runs unprivileged as `GUI_USER` with FD `200>&-` closed, reads credentials
+  from a `0600` JSON file that is unlinked immediately on startup (never
+  exposed in process `argv`), queues validated commands under `flock` into a
+  `0600` command file, masks `MQTT_PASSWORD` as `"***"` in `--status --json`,
+  and enforces mode `0640` (`root:<GUI_USER>`) on
+  `/etc/kiosk-monitor/kiosk-monitor.conf` whenever `MQTT_PASSWORD` or
+  `FRIGATE_PASSWORD` is written inline by `--reconfig` or the TUI.
+- **Strict remote `cmd/navigate` validation & loopback-only CDP**: Remote
+  navigation accepts only `http://` and `https://` URLs (rejecting `file://`,
+  `javascript:`, `chrome://`, `data:`, control characters, and leading `-`),
+  supports an optional exact hostname/IP allowlist
+  (`MQTT_NAVIGATE_ALLOWED_HOSTS`), and binds Chromium's internal DevTools
+  socket strictly to `127.0.0.1` without `--remote-allow-origins=*` (omitted
+  entirely when `MQTT_ALLOW_COMMANDS=false` or `MQTT_ALLOW_NAVIGATE=false`).
+
 ## [6.16.0] — 2026-12-06
 
 ### Added

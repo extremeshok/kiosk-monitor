@@ -1,0 +1,3257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kiosk-monitor — Self-Healing Single &amp; Dual-HDMI Kiosk Watchdog for Raspberry Pi OS</title>
+  <meta name="description" content="Turn any Raspberry Pi into a self-healing single or dual-HDMI 24/7 kiosk on stock Raspberry Pi OS (Wayland/labwc &amp; X11). Interactive config builder for Frigate NVR, Home Assistant MQTT Auto-Discovery, UniFi Protect, go2rtc, MediaMTX, Blue Iris, Grafana, and fleet digital signage.">
+  <meta name="theme-color" content="#0d1117">
+  <link rel="canonical" href="https://extremeshok.github.io/kiosk-monitor/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d1117'/%3E%3Crect x='6' y='12' width='24' height='18' rx='3' fill='%23161b22' stroke='%2310b981' stroke-width='2.5'/%3E%3Crect x='34' y='12' width='24' height='18' rx='3' fill='%23161b22' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Cpath d='M8 46h12l4-8 6 14 5-10 4 4h17' fill='none' stroke='%2310b981' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="kiosk-monitor">
+  <meta property="og:title" content="kiosk-monitor — Self-Healing Dual-HDMI Kiosk Watchdog for Raspberry Pi OS">
+  <meta property="og:description" content="Zero-maintenance single &amp; dual-HDMI Chromium + hardware VLC RTSP watchdog for Raspberry Pi OS (Wayland/labwc &amp; X11) with interactive config builder, Frigate NVR support, Home Assistant MQTT Auto-Discovery, and cloud-init provisioning.">
+  <meta property="og:url" content="https://extremeshok.github.io/kiosk-monitor/">
+  <meta property="og:image" content="https://extremeshok.github.io/kiosk-monitor/media/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="kiosk-monitor — Self-Healing Dual-HDMI Kiosk Watchdog for Raspberry Pi">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="kiosk-monitor — Self-Healing Dual-HDMI Kiosk Watchdog for Raspberry Pi OS">
+  <meta name="twitter:description" content="Build your Raspberry Pi kiosk config in seconds: Frigate NVR, Home Assistant MQTT Auto-Discovery, UniFi Protect Viewport, go2rtc, Grafana, rotating playlists, and cloud-init.">
+  <meta name="twitter:image" content="https://extremeshok.github.io/kiosk-monitor/media/social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "kiosk-monitor",
+    "headline": "Self-Healing Single & Dual-HDMI Kiosk Watchdog for Raspberry Pi OS",
+    "description": "Self-contained Bash kiosk watchdog with interactive TUI for Raspberry Pi OS trixie (Wayland/labwc and X11). Supervises Chromium and hardware-decoded VLC across one or two HDMI outputs with pixel-freeze detection, Frigate NVR JSMpeg bypass, Home Assistant MQTT Auto-Discovery, CDP playlist rotation, and pull-based remote fleet config.",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Raspberry Pi OS (Debian 13 trixie, Linux)",
+    "softwareVersion": "6.17.0",
+    "url": "https://extremeshok.github.io/kiosk-monitor/",
+    "downloadUrl": "https://github.com/extremeshok/kiosk-monitor/releases/latest",
+    "installUrl": "https://extremeshok.github.io/kiosk-monitor/#builder",
+    "codeRepository": "https://github.com/extremeshok/kiosk-monitor",
+    "image": "https://extremeshok.github.io/kiosk-monitor/media/social-preview.png",
+    "license": "https://github.com/extremeshok/kiosk-monitor/blob/main/LICENSE",
+    "author": {
+      "@type": "Person",
+      "name": "extremeshok",
+      "url": "https://github.com/extremeshok"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-deep: #090d12;
+      --surface: #161b22;
+      --surface-2: #1c222b;
+      --surface-3: #222934;
+      --border: #2a323e;
+      --border-strong: #3a4556;
+      --text: #f0f6fc;
+      --text-muted: #9aa7b8;
+      --text-dim: #707d8f;
+      --emerald: #10b981;
+      --emerald-bright: #34d399;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(16, 185, 129, 0.38);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --cyan-border: rgba(56, 189, 248, 0.38);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.4);
+      --danger: #f87171;
+      --radius-sm: 8px;
+      --radius: 12px;
+      --radius-lg: 16px;
+      --shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      color-scheme: dark;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    a {
+      color: var(--cyan);
+      text-decoration: none;
+    }
+
+    a:hover { text-decoration: underline; }
+
+    code, pre {
+      font-family: var(--font-mono);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Ambient top glow echoing social-preview.png */
+    .ambient-bg {
+      position: relative;
+      background:
+        radial-gradient(640px 360px at 78% 12%, rgba(16, 185, 129, 0.14), transparent 70%),
+        radial-gradient(560px 320px at 22% 8%, rgba(56, 189, 248, 0.10), transparent 70%),
+        var(--bg);
+    }
+
+    /* Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(13, 17, 23, 0.86);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 62px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+      letter-spacing: -0.02em;
+      text-decoration: none;
+    }
+
+    .brand:hover { text-decoration: none; }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.2), 0 0 12px var(--emerald);
+      flex-shrink: 0;
+    }
+
+    .ver-pill {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--emerald-soft);
+      color: var(--emerald-bright);
+      border: 1px solid var(--emerald-border);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 0.9rem;
+    }
+
+    .nav-links a {
+      color: var(--text-muted);
+      font-weight: 500;
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .nav-gh {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 13px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text) !important;
+      font-weight: 600;
+    }
+
+    .nav-gh:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-2);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 48px 0 40px;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: 36px;
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-bottom: 16px;
+    }
+
+    .eyebrow strong {
+      color: var(--emerald-bright);
+      font-weight: 600;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(1.9rem, 3.6vw, 2.85rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      font-weight: 800;
+    }
+
+    .gradient-text {
+      background: linear-gradient(95deg, var(--emerald-bright) 0%, var(--cyan) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-sub {
+      margin: 0 0 22px;
+      font-size: 1.04rem;
+      color: var(--text-muted);
+      max-width: 58ch;
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 22px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+      text-decoration: none;
+      font-family: inherit;
+    }
+
+    .btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      text-decoration: none;
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(52, 211, 153, 0.5);
+      color: #04130d;
+      box-shadow: 0 6px 22px rgba(16, 185, 129, 0.25);
+    }
+
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #34d399, #10b981);
+      border-color: #6ee7b7;
+      color: #04130d;
+    }
+
+    .btn-sm {
+      padding: 6px 11px;
+      font-size: 0.8rem;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+
+    .btn-ghost:hover {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    /* Quick install pills in hero */
+    .quick-pills {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      box-shadow: var(--shadow);
+    }
+
+    .pill-switch {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill-tabs {
+      display: inline-flex;
+      background: var(--bg-deep);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .pill-tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .pill-tab.active {
+      background: var(--emerald-soft);
+      color: var(--emerald-bright);
+    }
+
+    .pill-cmd-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--bg-deep);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+
+    .pill-cmd {
+      margin: 0;
+      flex: 1;
+      min-width: 0;
+      font-size: 0.8rem;
+      color: #d2e4f8;
+      white-space: nowrap;
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+
+    .hero-media {
+      position: relative;
+    }
+
+    .hero-media-frame {
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-deep);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(16, 185, 129, 0.12);
+    }
+
+    .hero-media-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 2 / 1;
+      object-fit: cover;
+    }
+
+    .hero-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+
+    .stat-val {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .stat-val .dot-em {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+
+    .stat-val .dot-cy {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--cyan);
+      flex-shrink: 0;
+    }
+
+    .stat-lbl {
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Section framing */
+    section.block {
+      padding: 56px 0;
+      border-top: 1px solid rgba(42, 50, 62, 0.65);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--emerald-bright);
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: clamp(1.45rem, 2.4vw, 2rem);
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+
+    .section-desc {
+      margin: 6px 0 0;
+      color: var(--text-muted);
+      max-width: 66ch;
+      font-size: 0.95rem;
+    }
+
+    /* Config Builder */
+    .preset-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+
+    .preset-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font-size: 0.83rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .preset-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .preset-btn.active {
+      background: var(--emerald-soft);
+      border-color: var(--emerald);
+      color: var(--emerald-bright);
+      box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25);
+    }
+
+    .preset-tag {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--cyan);
+    }
+
+    .builder-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+      gap: 22px;
+      align-items: start;
+    }
+
+    .form-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+
+    .card-highlight {
+      border-color: var(--emerald-border);
+      box-shadow: inset 0 1px 0 rgba(16, 185, 129, 0.18);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .card-header.collapsed-head {
+      margin-bottom: 0;
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 0.96rem;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .badge {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+      background: var(--surface-2);
+    }
+
+    .badge-em {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: var(--emerald-bright);
+    }
+
+    .badge-cy {
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+      color: var(--cyan);
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .field-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field.full { grid-column: 1 / -1; }
+
+    label.field-label {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    label.field-label code {
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+
+    input[type="text"],
+    input[type="url"],
+    input[type="number"],
+    input[type="time"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--bg-deep);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      padding: 9px 11px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    select {
+      font-family: var(--font-sans);
+      cursor: pointer;
+    }
+
+    textarea {
+      resize: vertical;
+      min-height: 82px;
+      line-height: 1.5;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
+      outline: none;
+    }
+
+    .help-text {
+      font-size: 0.76rem;
+      color: var(--text-dim);
+      line-height: 1.45;
+    }
+
+    /* Segmented control */
+    .seg {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      background: var(--bg-deep);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 3px;
+      gap: 3px;
+    }
+
+    .seg-3 { grid-template-columns: repeat(3, 1fr); }
+
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 7px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .seg button.active {
+      background: var(--surface-3);
+      color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--border-strong);
+    }
+
+    /* Toggle switch */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid rgba(42, 50, 62, 0.55);
+    }
+
+    .switch-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .switch-row:first-child { padding-top: 0; }
+
+    .switch-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .switch-title {
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .switch-desc {
+      font-size: 0.76rem;
+      color: var(--text-dim);
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: var(--bg-deep);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      transition: transform 0.18s ease, background 0.18s ease;
+    }
+
+    .switch input:checked + .slider {
+      background: var(--emerald-soft);
+      border-color: var(--emerald);
+    }
+
+    .switch input:checked + .slider::before {
+      transform: translateX(18px);
+      background: var(--emerald-bright);
+    }
+
+    .switch input:focus-visible + .slider {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+
+    .sub-panel {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+    }
+
+    .hidden { display: none !important; }
+
+    .inline-alert {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: #fde68a;
+      font-size: 0.79rem;
+    }
+
+    /* Sticky Live Output Panel */
+    .output-wrap {
+      position: sticky;
+      top: 78px;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    .output-tabs {
+      display: flex;
+      background: var(--bg-deep);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    .output-tab {
+      flex: 1 0 auto;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 0.83rem;
+      font-weight: 600;
+      padding: 13px 14px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      white-space: nowrap;
+      transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .output-tab:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .output-tab[aria-selected="true"] {
+      color: var(--emerald-bright);
+      border-bottom-color: var(--emerald);
+      background: rgba(16, 185, 129, 0.06);
+    }
+
+    .output-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .output-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    .output-filename {
+      font-family: var(--font-mono);
+      color: var(--cyan);
+      font-weight: 600;
+    }
+
+    .output-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .code-viewport {
+      margin: 0;
+      padding: 16px;
+      background: #0a0e14;
+      color: #dbeafe;
+      font-size: 0.8rem;
+      line-height: 1.58;
+      overflow: auto;
+      max-height: 540px;
+      min-height: 290px;
+      white-space: pre;
+      tab-size: 2;
+    }
+
+    .output-footer {
+      padding: 10px 14px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.77rem;
+      color: var(--text-muted);
+    }
+
+    .summary-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .chip.on {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: var(--emerald-bright);
+    }
+
+    .chip.cy {
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+      color: var(--cyan);
+    }
+
+    /* Comparison table */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+
+    table.compare {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 720px;
+      font-size: 0.88rem;
+    }
+
+    table.compare th,
+    table.compare td {
+      padding: 13px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    table.compare tbody tr:last-child td { border-bottom: 0; }
+
+    table.compare thead th {
+      background: var(--bg-deep);
+      font-size: 0.84rem;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    table.compare th.col-km,
+    table.compare td.col-km {
+      background: rgba(16, 185, 129, 0.07);
+      border-left: 1px solid var(--emerald-border);
+      border-right: 1px solid var(--emerald-border);
+    }
+
+    table.compare thead th.col-km {
+      background: rgba(16, 185, 129, 0.14);
+      color: var(--emerald-bright);
+    }
+
+    .yes {
+      color: var(--emerald-bright);
+      font-weight: 700;
+    }
+
+    .no { color: var(--text-dim); }
+    .part { color: var(--amber); font-weight: 600; }
+
+    /* TUI showcase */
+    .tui-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 28px;
+      align-items: center;
+    }
+
+    .terminal-frame {
+      background: var(--bg-deep);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--text-muted);
+    }
+
+    .term-dots {
+      display: inline-flex;
+      gap: 6px;
+    }
+
+    .term-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--border-strong);
+    }
+
+    .term-dots span:nth-child(1) { background: #ef4444; }
+    .term-dots span:nth-child(2) { background: #f59e0b; }
+    .term-dots span:nth-child(3) { background: #10b981; }
+
+    .terminal-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 900 / 444;
+    }
+
+    .feature-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .feature-list li {
+      display: flex;
+      gap: 12px;
+      padding: 13px 15px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    .feat-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--emerald-soft);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald-bright);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .feat-body strong {
+      display: block;
+      font-size: 0.92rem;
+      margin-bottom: 2px;
+    }
+
+    .feat-body span {
+      font-size: 0.83rem;
+      color: var(--text-muted);
+    }
+
+    /* Guides Grid */
+    .guides-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 16px;
+    }
+
+    .guide-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      transition: border-color 0.16s ease, transform 0.16s ease, background 0.16s ease;
+    }
+
+    .guide-card:hover {
+      text-decoration: none;
+      border-color: var(--emerald-border);
+      background: var(--surface-2);
+      transform: translateY(-2px);
+    }
+
+    .guide-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .guide-card h3 {
+      margin: 8px 0 6px;
+      font-size: 1rem;
+      line-height: 1.3;
+    }
+
+    .guide-card p {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .guide-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--cyan);
+      margin-top: 4px;
+    }
+
+    .eco-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 24px;
+      padding: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      align-items: center;
+    }
+
+    .eco-label {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-right: 6px;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 42px;
+      background: var(--bg-deep);
+      font-size: 0.86rem;
+      color: var(--text-muted);
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    .footer-links a { color: var(--text-muted); }
+    .footer-links a:hover { color: var(--text); }
+
+    /* Responsive */
+    @media (max-width: 1024px) {
+      .hero-grid,
+      .builder-grid,
+      .tui-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .output-wrap {
+        position: static;
+      }
+    }
+
+    @media (max-width: 680px) {
+      .nav-links a:not(.nav-gh) { display: none; }
+      .hero { padding: 30px 0 28px; }
+      section.block { padding: 40px 0; }
+      .field-grid,
+      .field-grid-3,
+      .hero-stats {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="kiosk-monitor home">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>kiosk-monitor</span>
+        <span class="ver-pill">v6.17.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#builder">Config Builder</a>
+        <a href="#why">Why kiosk-monitor</a>
+        <a href="#tui">TUI Demo</a>
+        <a href="#guides">Guides</a>
+        <a class="nav-gh" href="https://github.com/extremeshok/kiosk-monitor" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="ambient-bg hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <strong>Raspberry Pi OS trixie</strong>
+            <span>&middot;</span>
+            <span>Wayland (labwc) &amp; X11</span>
+            <span>&middot;</span>
+            <span>Zero OS Reflash</span>
+          </div>
+          <h1>
+            Self-Healing Single &amp; Dual-HDMI <span class="gradient-text">Kiosk Watchdog</span> for Raspberry Pi OS
+          </h1>
+          <p class="hero-sub">
+            Supervise Chromium dashboards and hardware-decoded VLC RTSP streams across one or two HDMI outputs with per-monitor pixel-freeze detection, OOM leak protection, Frigate NVR JSMpeg bypass, and native Home Assistant MQTT Auto-Discovery.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#builder">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg>
+              <span>Build Your Config</span>
+            </a>
+            <a class="btn" href="https://github.com/extremeshok/kiosk-monitor" target="_blank" rel="noopener">GitHub Repo</a>
+            <a class="btn" href="https://github.com/extremeshok/kiosk-monitor/releases" target="_blank" rel="noopener">Releases &amp; .deb</a>
+            <a class="btn" href="#guides">Guides</a>
+            <a class="btn" href="https://github.com/extremeshok/kiosk-monitor/discussions" target="_blank" rel="noopener">Discussions</a>
+          </div>
+
+          <div class="quick-pills" aria-label="Quick install commands">
+            <div class="pill-switch">
+              <div class="pill-tabs" role="tablist" aria-label="Quick install method">
+                <button type="button" class="pill-tab active" role="tab" aria-selected="true" data-hero-install="curl">curl | sudo bash</button>
+                <button type="button" class="pill-tab" role="tab" aria-selected="false" data-hero-install="deb">.deb package</button>
+              </div>
+              <span class="help-text">Stock Raspberry Pi OS trixie (64-bit Desktop)</span>
+            </div>
+            <div class="pill-cmd-row">
+              <pre class="pill-cmd" id="hero-install-cmd">curl -fsSL https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kiosk-monitor.sh | sudo bash -s -- --install</pre>
+              <button type="button" class="btn btn-sm" id="hero-copy-btn">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-media">
+          <div class="hero-media-frame">
+            <img src="media/social-preview.png" width="1280" height="640" alt="kiosk-monitor driving dual HDMI displays from a Raspberry Pi with live camera grid and healthy dashboard">
+          </div>
+          <div class="hero-stats">
+            <div class="stat-card">
+              <div class="stat-val"><span class="dot-em" aria-hidden="true"></span>Dual-HDMI</div>
+              <div class="stat-lbl">Independent Chromium &amp; VLC</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-val"><span class="dot-cy" aria-hidden="true"></span>Pixel Watchdog</div>
+              <div class="stat-lbl">Freeze, RTSP &amp; OOM healing</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-val"><span class="dot-em" aria-hidden="true"></span>HA MQTT Native</div>
+              <div class="stat-lbl">Auto-discovery &amp; live popups</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Config Builder -->
+    <section id="builder" class="block">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Interactive Generator</div>
+            <h2>Kiosk Config &amp; Install Builder</h2>
+            <p class="section-desc">
+              Pick a preset or customize your displays, power schedule, Frigate helper, Home Assistant MQTT Auto-Discovery, or fleet sync. Outputs update live with shell-safe quoting and valid Raspberry Pi Imager <code>cloud-init</code> YAML.
+            </p>
+          </div>
+          <button type="button" class="btn btn-sm" id="reset-builder-btn">Reset to Frigate Default</button>
+        </div>
+
+        <div class="preset-bar" role="group" aria-label="One-click presets" id="preset-bar">
+          <button type="button" class="preset-btn active" data-preset="frigate">Frigate NVR</button>
+          <button type="button" class="preset-btn" data-preset="home-assistant">Home Assistant <span class="preset-tag">MQTT</span></button>
+          <button type="button" class="preset-btn" data-preset="unifi-protect">UniFi Protect Viewport</button>
+          <button type="button" class="preset-btn" data-preset="go2rtc">go2rtc Multi-Cam Grid</button>
+          <button type="button" class="preset-btn" data-preset="mediamtx">MediaMTX</button>
+          <button type="button" class="preset-btn" data-preset="blue-iris">Blue Iris UI3</button>
+          <button type="button" class="preset-btn" data-preset="grafana">Grafana / NOC TV</button>
+          <button type="button" class="preset-btn" data-preset="playlist">Rotating Signage Playlist</button>
+          <button type="button" class="preset-btn" data-preset="dual-hdmi">Dual-HDMI Mix</button>
+          <button type="button" class="preset-btn" data-preset="fleet-remote">Fleet Remote Config</button>
+        </div>
+
+        <div class="builder-grid">
+          <!-- Left column: Form controls -->
+          <div class="form-stack">
+            <!-- Display 1 -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">Display 1 <span class="badge badge-em">Primary</span></h3>
+                <div class="seg" style="width: 210px;" role="group" aria-label="Display 1 mode">
+                  <button type="button" id="mode1-chrome" class="active" data-mode1="chrome">Chromium</button>
+                  <button type="button" id="mode1-vlc" data-mode1="vlc">VLC RTSP</button>
+                </div>
+              </div>
+
+              <div class="field-grid">
+                <div class="field full" id="playlist-toggle-wrap">
+                  <div class="switch-row" style="padding: 2px 0 8px;">
+                    <div class="switch-meta">
+                      <span class="switch-title">Rotating Playlist Mode (zero-flicker CDP)</span>
+                      <span class="switch-desc">Cycle multiple dashboards or signage slides in-place via <code>URL_LIST</code></span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="playlistEnabled">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="field full" id="url1-single-wrap">
+                  <label class="field-label" for="url1">
+                    <span id="url1-label">Target URL</span>
+                    <code>URL</code>
+                  </label>
+                  <input type="text" id="url1" value="http://frigate.local:5000/#birdseye" placeholder="http://frigate.local:5000/#birdseye" spellcheck="false" autocomplete="off">
+                  <div id="unifi-warn-1" class="inline-alert hidden" role="status">
+                    <span>UniFi Protect <code>rtsps://...:7441/?enableSrtp</code> detected. VLC works reliably on plain <code>rtsp://...:7447/</code>.</span>
+                    <button type="button" class="btn btn-sm" id="fix-unifi-1">Convert to :7447</button>
+                  </div>
+                </div>
+
+                <div class="field full hidden" id="url1-playlist-wrap">
+                  <label class="field-label" for="playlistUrls">
+                    <span>Playlist URLs (one per line)</span>
+                    <code>URL_LIST</code>
+                  </label>
+                  <textarea id="playlistUrls" spellcheck="false" placeholder="http://frigate.local:5000/#birdseye&#10;http://homeassistant.local:8123/lovelace/wall?kiosk"></textarea>
+                  <div class="field-grid" style="margin-top: 8px;">
+                    <div class="field">
+                      <label class="field-label" for="rotateInterval">
+                        <span>Rotation Interval (sec)</span>
+                        <code>URL_ROTATE_INTERVAL</code>
+                      </label>
+                      <input type="number" id="rotateInterval" min="5" max="86400" step="5" value="45">
+                    </div>
+                    <div class="field">
+                      <span class="field-label">First slide fallback</span>
+                      <span class="help-text" style="padding-top: 7px;">Line 1 is also written to <code>URL</code> for cold-boot health checks.</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="output1">
+                    <span>HDMI Output</span>
+                    <code>OUTPUT</code>
+                  </label>
+                  <select id="output1">
+                    <option value="">auto (primary output)</option>
+                    <option value="HDMI-A-1" selected>HDMI-A-1</option>
+                    <option value="HDMI-A-2">HDMI-A-2</option>
+                  </select>
+                </div>
+
+                <div class="field" id="scale1-wrap">
+                  <label class="field-label" for="chromeScale">
+                    <span>UI Scale Factor</span>
+                    <code>CHROME_SCALE</code>
+                  </label>
+                  <input type="text" id="chromeScale" list="scale-presets" placeholder="default (e.g. 1.25 for 4K)" spellcheck="false">
+                  <datalist id="scale-presets">
+                    <option value="1.0"></option>
+                    <option value="1.15"></option>
+                    <option value="1.25"></option>
+                    <option value="1.5"></option>
+                    <option value="2.0"></option>
+                  </datalist>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="rotation1">
+                    <span>Display Rotation</span>
+                    <code>FORCE_ROTATION</code>
+                  </label>
+                  <select id="rotation1">
+                    <option value="" selected>Default (keep current)</option>
+                    <option value="normal">normal (0&deg;)</option>
+                    <option value="90">90&deg; (portrait)</option>
+                    <option value="180">180&deg; (inverted)</option>
+                    <option value="270">270&deg; (portrait right)</option>
+                    <option value="flipped">flipped</option>
+                    <option value="flipped-90">flipped-90</option>
+                    <option value="flipped-180">flipped-180</option>
+                    <option value="flipped-270">flipped-270</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Display 2 (Dual-HDMI) -->
+            <div class="card">
+              <div class="card-header" id="dual-head">
+                <h3 class="card-title">Display 2 <span class="badge badge-cy">Dual-HDMI</span></h3>
+                <label class="switch" aria-label="Enable Display 2">
+                  <input type="checkbox" id="dualEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="dual-body" class="hidden">
+                <div class="field-grid">
+                  <div class="field full">
+                    <label class="field-label">
+                      <span>Display 2 Mode</span>
+                      <code>MODE2</code>
+                    </label>
+                    <div class="seg" role="group" aria-label="Display 2 mode">
+                      <button type="button" id="mode2-chrome" data-mode2="chrome">Chromium</button>
+                      <button type="button" id="mode2-vlc" class="active" data-mode2="vlc">VLC RTSP</button>
+                    </div>
+                  </div>
+                  <div class="field full">
+                    <label class="field-label" for="url2">
+                      <span>Display 2 URL / Stream</span>
+                      <code>URL2</code>
+                    </label>
+                    <input type="text" id="url2" value="rtsp://frigate.local:8554/front_door" placeholder="rtsp://frigate.local:8554/front_door" spellcheck="false" autocomplete="off">
+                    <div id="unifi-warn-2" class="inline-alert hidden" role="status">
+                      <span>UniFi Protect <code>rtsps://...:7441/?enableSrtp</code> detected. Convert to plain <code>rtsp://...:7447/</code> for VLC.</span>
+                      <button type="button" class="btn btn-sm" id="fix-unifi-2">Convert to :7447</button>
+                    </div>
+                  </div>
+                  <div class="field full">
+                    <label class="field-label" for="output2">
+                      <span>Display 2 Output</span>
+                      <code>OUTPUT2</code>
+                    </label>
+                    <select id="output2">
+                      <option value="">auto (secondary output)</option>
+                      <option value="HDMI-A-2" selected>HDMI-A-2</option>
+                      <option value="HDMI-A-1">HDMI-A-1</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Frigate NVR Helper (auto-shown when Frigate active) -->
+            <div class="card card-highlight" id="frigate-card">
+              <div class="card-header">
+                <h3 class="card-title">Frigate NVR Helper <span class="badge badge-em">0.14–0.18+</span></h3>
+                <span class="help-text">Auto-detected from URL</span>
+              </div>
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Frameless Edge-to-Edge Wall</span>
+                  <span class="switch-desc">Hides Frigate sidebar, statusbar, and top toolbar (<code>FRIGATE_HIDE_CHROME=true</code>)</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="frigateHideChrome" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">MSE-Freeze JSMpeg Bypass</span>
+                  <span class="switch-desc">Prevents Chromium MSE ChunkDemuxer freezes while keeping RTSP restream active</span>
+                </div>
+                <select id="chromeViaJsmpeg" aria-label="CHROME_VIA_JSMPEG" style="width: 112px; padding: 6px 8px;">
+                  <option value="auto" selected>auto</option>
+                  <option value="true">true</option>
+                  <option value="false">false</option>
+                </select>
+              </div>
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Authenticated HTTPS (:8971)</span>
+                  <span class="switch-desc">Auto-login using a <code>0600</code> credentials file (<code>FRIGATE_CREDENTIALS_FILE</code>)</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="frigateAuthEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="frigate-auth-wrap" class="sub-panel hidden">
+                <div class="field">
+                  <label class="field-label" for="frigateCredFile">
+                    <span>Credentials File Path (mode 0600)</span>
+                    <code>FRIGATE_CREDENTIALS_FILE</code>
+                  </label>
+                  <input type="text" id="frigateCredFile" value="/etc/kiosk-monitor/frigate.cred" spellcheck="false">
+                  <span class="help-text">Contains <code>FRIGATE_USER=...</code> and <code>FRIGATE_PASSWORD=...</code> so secrets stay out of <code>kiosk-monitor.conf</code>.</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Power & Stability -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">Power &amp; Stability Guards</h3>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Overnight Display Blank</span>
+                  <span class="switch-desc">Power screens off via <code>wlopm</code> / DPMS without breaking Wayland layout</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="blankEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="blank-times-wrap" class="sub-panel hidden" style="margin-bottom: 10px;">
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="displayOffAt">
+                      <span>Blank At</span>
+                      <code>DISPLAY_OFF_AT</code>
+                    </label>
+                    <input type="time" id="displayOffAt" value="23:00">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="displayOnAt">
+                      <span>Wake At</span>
+                      <code>DISPLAY_ON_AT</code>
+                    </label>
+                    <input type="time" id="displayOnAt" value="06:30">
+                  </div>
+                </div>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Memory-Leak RSS Guard (MiB)</span>
+                  <span class="switch-desc">Cleanly restarts a leaking browser before OOM hangs SSH (<code>0</code> disables)</span>
+                </div>
+                <input type="number" id="maxMemMb" min="0" max="16384" step="128" value="1536" aria-label="INSTANCE_MAX_MEM_MB" style="width: 112px; padding: 6px 8px;">
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Scheduled Daily Recycle</span>
+                  <span class="switch-desc">Clean refresh at off-peak hours (staggered +60s on Display 2)</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <input type="time" id="restartSchedule" value="04:00" aria-label="RESTART_SCHEDULE" style="width: 108px; padding: 5px 8px;">
+                  <label class="switch" aria-label="Enable daily recycle">
+                    <input type="checkbox" id="recycleEnabled" checked>
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Static Signage Mode</span>
+                  <span class="switch-desc">Sets <code>STALL_RETRIES=0</code> so static posters never trigger freeze restarts</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="staticSignage">
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-meta">
+                  <span class="switch-title">Trust Self-Signed HTTPS</span>
+                  <span class="switch-desc">Sets <code>IGNORE_TLS_ERRORS=true</code> for local LAN certs (Frigate :8971, Grafana)</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="ignoreTls">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Home Assistant MQTT Auto-Discovery (v6.17.0) -->
+            <div class="card">
+              <div class="card-header" id="mqtt-head">
+                <h3 class="card-title">Home Assistant MQTT Auto-Discovery <span class="badge badge-cy">v6.17.0</span></h3>
+                <label class="switch" aria-label="Enable Home Assistant MQTT Auto-Discovery">
+                  <input type="checkbox" id="mqttEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="mqtt-body" class="hidden">
+                <p class="help-text" style="margin: 0 0 12px;">
+                  Zero-dependency Python stdlib MQTT 3.1.1 bridge. Exposes health/RAM sensors, a native <strong>Display Power</strong> switch, restart/next-slide buttons, and instant doorbell camera popups via loopback CDP.
+                </p>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="mqttHost">
+                      <span>Broker Host</span>
+                      <code>MQTT_HOST</code>
+                    </label>
+                    <input type="text" id="mqttHost" value="homeassistant.local" placeholder="homeassistant.local" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mqttPort">
+                      <span>Broker Port</span>
+                      <code>MQTT_PORT</code>
+                    </label>
+                    <input type="number" id="mqttPort" min="1" max="65535" value="1883">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mqttUser">
+                      <span>MQTT Username</span>
+                      <code>MQTT_USER</code>
+                    </label>
+                    <input type="text" id="mqttUser" value="kiosk" placeholder="kiosk (optional)" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mqttPasswordFile">
+                      <span>Password File (0600)</span>
+                      <code>MQTT_PASSWORD_FILE</code>
+                    </label>
+                    <input type="text" id="mqttPasswordFile" value="/etc/kiosk-monitor/mqtt.pass" placeholder="/etc/kiosk-monitor/mqtt.pass" spellcheck="false">
+                  </div>
+                </div>
+                <div class="sub-panel">
+                  <div class="switch-row">
+                    <div class="switch-meta">
+                      <span class="switch-title">Use TLS (MQTTS)</span>
+                      <span class="switch-desc">Encrypts broker connection (<code>MQTT_TLS=true</code>, port 8883)</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="mqttTls">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-meta">
+                      <span class="switch-title">Allow Remote Commands</span>
+                      <span class="switch-desc">Enables Display Power switch, Restart, and Next Slide buttons</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="mqttAllowCommands" checked>
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row" id="mqtt-nav-row">
+                    <div class="switch-meta">
+                      <span class="switch-title">Allow Doorbell / Event URL Popups</span>
+                      <span class="switch-desc">Enables <code>cmd/navigate</code> temporary camera overlays via loopback CDP</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="mqttAllowNavigate" checked>
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Fleet Remote Config -->
+            <div class="card">
+              <div class="card-header" id="remote-head">
+                <h3 class="card-title">Fleet Remote Config Sync <span class="badge">39-key allowlist</span></h3>
+                <label class="switch" aria-label="Enable Fleet Remote Config">
+                  <input type="checkbox" id="remoteEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="remote-body" class="hidden">
+                <p class="help-text" style="margin: 0 0 12px;">
+                  Safely pull display, playlist, and schedule overlays over HTTPS with ETag <code>304</code> caching and offline fallback. Payloads are never shell-sourced and cannot override local credentials or MQTT settings.
+                </p>
+                <div class="field-grid">
+                  <div class="field full">
+                    <label class="field-label" for="remoteUrl">
+                      <span>Remote Overlay URL</span>
+                      <code>REMOTE_CONFIG_URL</code>
+                    </label>
+                    <input type="text" id="remoteUrl" value="https://config.example.com/kiosks/{hostname}.conf" placeholder="https://config.example.com/kiosks/{hostname}.conf" spellcheck="false">
+                    <span class="help-text">Supports <code>{hostname}</code> expansion (short hostname) and flat <code>KEY=VALUE</code> or JSON payloads.</span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="remoteInterval">
+                      <span>Poll Interval (sec)</span>
+                      <code>REMOTE_CONFIG_INTERVAL</code>
+                    </label>
+                    <input type="number" id="remoteInterval" min="0" max="86400" step="60" value="300">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="remoteAuthFile">
+                      <span>Auth Header File (optional)</span>
+                      <code>REMOTE_CONFIG_AUTH_FILE</code>
+                    </label>
+                    <input type="text" id="remoteAuthFile" value="" placeholder="/etc/kiosk-monitor/remote.auth" spellcheck="false">
+                  </div>
+                </div>
+                <div id="remote-http-warn" class="inline-alert hidden" role="status">
+                  <span>Plain <code>http://</code> remote config URL detected — setting <code>REMOTE_CONFIG_ALLOW_INSECURE_HTTP=true</code>. Prefer HTTPS in production.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right column: Sticky 3-Tab Live Output -->
+          <div class="output-wrap" aria-live="polite">
+            <div class="output-tabs" role="tablist" aria-label="Generated output format">
+              <button type="button" class="output-tab" role="tab" id="tab-install" aria-selected="true" aria-controls="panel-output" data-tab="install">
+                <span>1. Quick Install</span>
+              </button>
+              <button type="button" class="output-tab" role="tab" id="tab-conf" aria-selected="false" aria-controls="panel-output" data-tab="conf">
+                <span>2. kiosk-monitor.conf</span>
+              </button>
+              <button type="button" class="output-tab" role="tab" id="tab-cloudinit" aria-selected="false" aria-controls="panel-output" data-tab="cloudinit">
+                <span>3. cloud-init (user-data)</span>
+              </button>
+            </div>
+
+            <div class="output-toolbar">
+              <div class="output-meta">
+                <span class="output-filename" id="output-filename">install-kiosk-monitor.sh</span>
+                <div class="pill-tabs" id="install-method-switch" role="group" aria-label="Installer method">
+                  <button type="button" class="pill-tab active" data-install-method="curl">curl | bash</button>
+                  <button type="button" class="pill-tab" data-install-method="deb">.deb package</button>
+                </div>
+              </div>
+              <div class="output-actions">
+                <button type="button" class="btn btn-sm btn-primary" id="copy-output-btn">Copy</button>
+                <button type="button" class="btn btn-sm" id="download-output-btn">Download</button>
+              </div>
+            </div>
+
+            <pre class="code-viewport" id="panel-output" role="tabpanel" aria-labelledby="tab-install"><code id="output-code"></code></pre>
+
+            <div class="output-footer">
+              <div class="summary-chips" id="summary-chips"></div>
+              <span id="output-note">Shell-quoted &amp; ready for Raspberry Pi OS trixie</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why kiosk-monitor? Comparison Table -->
+    <section id="why" class="block">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Built for 24/7 Reliability</div>
+            <h2>Why kiosk-monitor?</h2>
+            <p class="section-desc">
+              A three-line <code>chromium --kiosk</code> autostart script works until the first MSE stream freeze, OOM leak, or Wayland dual-HDMI reboot. Compare how <code>kiosk-monitor</code> holds up against common alternatives.
+            </p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare">
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col" class="col-km">kiosk-monitor</th>
+                <th scope="col">DIY Autostart Script</th>
+                <th scope="col">FullPageOS / Custom Image</th>
+                <th scope="col">Electron Touch Kiosks</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Installs on stock Raspberry Pi OS (no reflashing)</td>
+                <td class="col-km"><span class="yes">Yes (1 command or .deb)</span></td>
+                <td>Yes</td>
+                <td class="no">No (replaces OS)</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Wayland (<code>labwc</code>) + X11 support</td>
+                <td class="col-km"><span class="yes">Both (Wayland-first)</span></td>
+                <td class="part">Manual</td>
+                <td class="no">X11 / legacy-heavy</td>
+                <td class="part">Varies</td>
+              </tr>
+              <tr>
+                <td>Independent <strong>dual-HDMI</strong> supervision &amp; placement check</td>
+                <td class="col-km"><span class="yes">Yes (per-output recovery)</span></td>
+                <td class="no">Broken on Wayland</td>
+                <td class="no">Single display</td>
+                <td class="no">Single display</td>
+              </tr>
+              <tr>
+                <td><strong>Chromium + hardware VLC RTSP</strong> on one Pi</td>
+                <td class="col-km"><span class="yes">Yes (mix &amp; match)</span></td>
+                <td class="part">Manual</td>
+                <td class="no">Browser only</td>
+                <td class="no">Browser only</td>
+              </tr>
+              <tr>
+                <td>Per-monitor <strong>pixel-freeze detection</strong> (<code>grim</code> / <code>import</code>)</td>
+                <td class="col-km"><span class="yes">Yes (0 = static opt-out)</span></td>
+                <td class="no">No (PID stays alive)</td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+              </tr>
+              <tr>
+                <td>Dead RTSP &amp; bare-desktop (<code>no-window</code>) healing</td>
+                <td class="col-km"><span class="yes">Yes (ffprobe + toplevel)</span></td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+              </tr>
+              <tr>
+                <td>Home Assistant <strong>MQTT Auto-Discovery</strong> &amp; doorbell popups</td>
+                <td class="col-km"><span class="yes">Built-in (v6.17.0 stdlib)</span></td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+                <td class="part">Config / MQTT</td>
+              </tr>
+              <tr>
+                <td>Zero-flicker <strong>CDP playlist rotation</strong> &amp; remote fleet sync</td>
+                <td class="col-km"><span class="yes">Yes (39-key allowlist)</span></td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+                <td class="part">Partial</td>
+              </tr>
+              <tr>
+                <td>Chromium <strong>RSS memory-leak guard</strong> + daily recycle</td>
+                <td class="col-km"><span class="yes">Yes (per-instance MiB)</span></td>
+                <td class="no">No (OOM hangs SSH)</td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+              </tr>
+              <tr>
+                <td>Scheduled screen power (<code>wlopm</code> / DPMS, layout-safe)</td>
+                <td class="col-km"><span class="yes">Yes</span></td>
+                <td class="part">Manual</td>
+                <td class="part">Manual</td>
+                <td class="part">Partial</td>
+              </tr>
+              <tr>
+                <td>Multi-NVR <code>--discover-streams</code> &amp; Frigate JSMpeg bypass</td>
+                <td class="col-km"><span class="yes">Built-in</span></td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+              </tr>
+              <tr>
+                <td>Zero-SSH <code>cloud-init</code> + interactive TUI + <code>--doctor</code></td>
+                <td class="col-km"><span class="yes">Yes (10 presets)</span></td>
+                <td class="no">No</td>
+                <td class="part">Web config</td>
+                <td class="part">Partial</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive TUI Demo -->
+    <section id="tui" class="block">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">On-Device Administration</div>
+            <h2>Interactive TUI &amp; Live Diagnostics</h2>
+            <p class="section-desc">
+              Prefer configuring directly on the Pi? Run <code>sudo kiosk-monitor</code> with no arguments to open the full menu-driven editor, service manager, stream discovery tool, and self-diagnostics.
+            </p>
+          </div>
+        </div>
+
+        <div class="tui-grid">
+          <div class="terminal-frame">
+            <div class="terminal-bar">
+              <div class="term-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <span>sudo kiosk-monitor &mdash; Raspberry Pi OS trixie</span>
+              <span>whiptail TUI</span>
+            </div>
+            <img src="media/kiosk-monitor-demo.gif" width="900" height="444" loading="lazy" alt="Animated demonstration of the kiosk-monitor interactive terminal user interface on Raspberry Pi OS">
+          </div>
+
+          <ul class="feature-list">
+            <li>
+              <div class="feat-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </div>
+              <div class="feat-body">
+                <strong>10 Built-In Quick-Start Presets</strong>
+                <span>Configure Frigate, Home Assistant MQTT, UniFi Protect, go2rtc, MediaMTX, Blue Iris, Grafana, playlists, or fleet sync without memorizing config keys.</span>
+              </div>
+            </li>
+            <li>
+              <div class="feat-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              </div>
+              <div class="feat-body">
+                <strong>Unified Multi-NVR <code>--discover-streams</code></strong>
+                <span>Auto-probes Frigate, go2rtc, MediaMTX, Viseron, and UniFi Protect Integration API to print ready-to-paste Chromium views and VLC RTSP URLs.</span>
+              </div>
+            </li>
+            <li>
+              <div class="feat-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+              </div>
+              <div class="feat-body">
+                <strong><code>--doctor</code> &amp; <code>--status --json</code></strong>
+                <span>Audit <code>labwc</code> <code>rc.xml</code>, Frigate routes, MQTT reachability, and live window placement, or stream redacted JSON telemetry to external monitors.</span>
+              </div>
+            </li>
+            <li>
+              <div class="feat-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9"/></svg>
+              </div>
+              <div class="feat-body">
+                <strong>Safe Reloads &amp; Credential Hygiene</strong>
+                <span><code>systemctl reload kiosk-monitor</code> validates config before applying; URL passwords and API tokens are automatically redacted in logs and status output.</span>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Guides & Ecosystem Grid -->
+    <section id="guides" class="block">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Documentation &amp; Ecosystem</div>
+            <h2>Platform Guides &amp; Ready-to-Use Recipes</h2>
+            <p class="section-desc">
+              Step-by-step walkthroughs tested on Raspberry Pi 4 and Pi 5 running stock Raspberry Pi OS trixie Desktop.
+            </p>
+          </div>
+          <a class="btn btn-sm" href="https://github.com/extremeshok/kiosk-monitor/tree/main/docs" target="_blank" rel="noopener">Browse All Docs</a>
+        </div>
+
+        <div class="guides-grid">
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/frigate-kiosk-guide.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-em">NVR</span>
+                <span class="badge">0.14–0.18+</span>
+              </div>
+              <h3>Frigate NVR Kiosk Guide</h3>
+              <p>Dedicated <code>/#birdseye</code> and <code>/?group=...</code> views, MSE-freeze JSMpeg bypass, frameless CSS walls, and authenticated HTTPS on port <code>8971</code>.</p>
+            </div>
+            <span class="guide-link">Read Frigate Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/home-assistant-guide.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-cy">Smart Home</span>
+                <span class="badge badge-em">MQTT v6.17</span>
+              </div>
+              <h3>Home Assistant Wall Dashboard</h3>
+              <p>Lovelace wall panels, native MQTT Auto-Discovery sensors &amp; display power switch, motion wake, doorbell camera popups, and overnight screen blanking.</p>
+            </div>
+            <span class="guide-link">Read Home Assistant Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/unifi-protect-guide.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-em">Viewport Alt</span>
+                <span class="badge">RTSP :7447</span>
+              </div>
+              <h3>UniFi Protect Viewport Guide</h3>
+              <p>Raspberry Pi 4/5 Viewport alternative with Integration API discovery (<code>--api-key-file</code>), hardware VLC RTSP, Chromium Live View, and dual-HDMI walls.</p>
+            </div>
+            <span class="guide-link">Read UniFi Protect Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/nvr-guide.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-cy">Multi-NVR</span>
+                <span class="badge">WebRTC &amp; RTSP</span>
+              </div>
+              <h3>go2rtc, MediaMTX, Blue Iris &amp; More</h3>
+              <p>Multi-camera <code>stream.html</code> grids in go2rtc, MediaMTX WebRTC players, Blue Iris UI3, Viseron, Scrypted NVR, Agent DVR, ZoneMinder, and Moonfire.</p>
+            </div>
+            <span class="guide-link">Read Multi-NVR Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/remote-config-signage.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-em">Signage &amp; Fleet</span>
+                <span class="badge">CDP Rotation</span>
+              </div>
+              <h3>Playlists &amp; Remote Fleet Config</h3>
+              <p>Zero-flicker loopback CDP <code>URL_LIST</code> playlists, static-poster <code>STALL_RETRIES=0</code>, and pull-based HTTPS <code>{hostname}</code> overlays with a 39-key allowlist.</p>
+            </div>
+            <span class="guide-link">Read Signage &amp; Fleet Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/cloud-init.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-cy">Zero-SSH</span>
+                <span class="badge">Pi Imager</span>
+              </div>
+              <h3>Raspberry Pi Imager cloud-init</h3>
+              <p>Flash an SD card and boot straight into a configured single or dual-HDMI kiosk with zero SSH using Raspberry Pi OS trixie <code>user-data</code> provisioning.</p>
+            </div>
+            <span class="guide-link">Read cloud-init Guide &rarr;</span>
+          </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/docs/recipes.md" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge">Copy-Paste</span>
+                <span class="badge">7 Scenarios</span>
+              </div>
+              <h3>Ready-to-Use Recipes</h3>
+              <p>Curated <code>kiosk-monitor.conf</code> snippets for dual-HDMI CCTV monitors, 4K Grafana NOC TVs, portrait menu boards, and multi-dashboard carousels.</p>
+            </div>
+            <span class="guide-link">Read Recipes &rarr;</span>
+          </a>
+        </div>
+
+        <div class="eco-strip" aria-label="Supported ecosystem and platforms">
+          <span class="eco-label">Works with</span>
+          <span class="chip on">Raspberry Pi OS trixie</span>
+          <span class="chip on">Wayland / labwc</span>
+          <span class="chip">X11 fallback</span>
+          <span class="chip cy">Chromium HW Decode</span>
+          <span class="chip cy">VLC RTSP</span>
+          <span class="chip on">Frigate NVR</span>
+          <span class="chip cy">Home Assistant MQTT</span>
+          <span class="chip">UniFi Protect</span>
+          <span class="chip">go2rtc</span>
+          <span class="chip">MediaMTX</span>
+          <span class="chip">Blue Iris UI3</span>
+          <span class="chip">Viseron</span>
+          <span class="chip">Grafana</span>
+          <span class="chip">Uptime Kuma</span>
+          <span class="chip">Debian .deb</span>
+          <span class="chip">cloud-init</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong style="color: var(--text);">kiosk-monitor</strong> &middot; MIT License &middot; Maintained by <a href="https://github.com/extremeshok" target="_blank" rel="noopener">extremeshok</a> &amp; contributors.
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/extremeshok/kiosk-monitor" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/extremeshok/kiosk-monitor/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/extremeshok/kiosk-monitor/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+        <a href="https://github.com/extremeshok/kiosk-monitor/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://github.com/extremeshok/kiosk-monitor/discussions" target="_blank" rel="noopener">Discussions</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var RAW_INSTALL_URL = 'https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kiosk-monitor.sh';
+      var RELEASES_API_URL = 'https://api.github.com/repos/extremeshok/kiosk-monitor/releases/latest';
+      var RELEASES_DL_BASE = 'https://github.com/extremeshok/kiosk-monitor/releases/download';
+
+      var VALID_ROTATIONS = {
+        '': true, 'normal': true, '90': true, '180': true, '270': true,
+        'flipped': true, 'flipped-90': true, 'flipped-180': true, 'flipped-270': true
+      };
+
+      var HERO_COMMANDS = {
+        curl: 'curl -fsSL ' + RAW_INSTALL_URL + ' | sudo bash -s -- --install',
+        deb: 'VER=$(curl -fsSL ' + RELEASES_API_URL + ' | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])") && curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb" && sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb" && sudo kiosk-monitor'
+      };
+
+      var PRESETS = {
+        'frigate': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://frigate.local:5000/#birdseye',
+          playlistUrls: 'http://frigate.local:5000/#birdseye\nhttp://homeassistant.local:8123/lovelace/wall?kiosk\nhttps://grafana.local/d/noc?kiosk',
+          rotateInterval: 45,
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          mode2: 'vlc',
+          url2: 'rtsp://frigate.local:8554/front_door',
+          output2: 'HDMI-A-2',
+          blankEnabled: false,
+          displayOffAt: '23:00',
+          displayOnAt: '06:30',
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: true,
+          chromeViaJsmpeg: 'auto',
+          frigateAuthEnabled: false,
+          frigateCredFile: '/etc/kiosk-monitor/frigate.cred',
+          mqttEnabled: false,
+          mqttHost: 'homeassistant.local',
+          mqttPort: '1883',
+          mqttUser: 'kiosk',
+          mqttPasswordFile: '/etc/kiosk-monitor/mqtt.pass',
+          mqttTls: false,
+          mqttAllowCommands: true,
+          mqttAllowNavigate: true,
+          remoteEnabled: false,
+          remoteUrl: 'https://config.example.com/kiosks/{hostname}.conf',
+          remoteInterval: 300,
+          remoteAuthFile: ''
+        },
+        'home-assistant': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://homeassistant.local:8123/lovelace/wall-panel?kiosk',
+          output1: 'HDMI-A-1',
+          chromeScale: '1.15',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: true,
+          displayOffAt: '23:00',
+          displayOnAt: '06:30',
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          chromeViaJsmpeg: 'auto',
+          frigateAuthEnabled: false,
+          mqttEnabled: true,
+          mqttHost: 'homeassistant.local',
+          mqttPort: '1883',
+          mqttUser: 'kiosk',
+          mqttPasswordFile: '/etc/kiosk-monitor/mqtt.pass',
+          mqttTls: false,
+          mqttAllowCommands: true,
+          mqttAllowNavigate: true,
+          remoteEnabled: false
+        },
+        'unifi-protect': {
+          mode1: 'vlc',
+          playlistEnabled: false,
+          url1: 'rtsp://192.168.1.1:7447/CAMERA_TOKEN',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: false,
+          maxMemMb: 0,
+          recycleEnabled: false,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'go2rtc': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://go2rtc.local:1984/stream.html?src=front_door&src=driveway&src=backyard&src=garage&mode=webrtc,mse&width=50%',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: false,
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'mediamtx': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://mediamtx.local:8889/cam1?controls=false&muted=true&autoplay=true',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: false,
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'blue-iris': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://blueiris.local:81/ui3.htm?group=AllCameras&maximize=1&timeout=0',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: false,
+          maxMemMb: 1024,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'grafana': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'https://grafana.internal/d/noc-overview?orgId=1&kiosk&refresh=30s',
+          output1: 'HDMI-A-1',
+          chromeScale: '1.5',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: true,
+          displayOffAt: '19:00',
+          displayOnAt: '07:30',
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: true,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'playlist': {
+          mode1: 'chrome',
+          playlistEnabled: true,
+          url1: 'http://frigate.local:5000/#birdseye',
+          playlistUrls: 'http://frigate.local:5000/#birdseye\nhttp://homeassistant.local:8123/lovelace/wall?kiosk\nhttps://grafana.local/d/noc?kiosk',
+          rotateInterval: 45,
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: false,
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: true,
+          ignoreTls: false,
+          frigateHideChrome: true,
+          chromeViaJsmpeg: 'auto',
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'dual-hdmi': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'http://frigate.local:5000/#birdseye',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: true,
+          mode2: 'vlc',
+          url2: 'rtsp://frigate.local:8554/front_door',
+          output2: 'HDMI-A-2',
+          blankEnabled: false,
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: false,
+          ignoreTls: false,
+          frigateHideChrome: true,
+          chromeViaJsmpeg: 'auto',
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: false
+        },
+        'fleet-remote': {
+          mode1: 'chrome',
+          playlistEnabled: false,
+          url1: 'https://signage.example.com/fallback',
+          output1: 'HDMI-A-1',
+          chromeScale: '',
+          rotation1: '',
+          dualEnabled: false,
+          blankEnabled: true,
+          displayOffAt: '21:00',
+          displayOnAt: '07:00',
+          maxMemMb: 1536,
+          recycleEnabled: true,
+          restartSchedule: '04:00',
+          staticSignage: true,
+          ignoreTls: false,
+          frigateHideChrome: false,
+          frigateAuthEnabled: false,
+          mqttEnabled: false,
+          remoteEnabled: true,
+          remoteUrl: 'https://config.example.com/kiosks/{hostname}.conf',
+          remoteInterval: 300,
+          remoteAuthFile: ''
+        }
+      };
+
+      var state = clonePreset('frigate');
+      var activeTab = 'install';
+      var installMethod = 'curl';
+
+      function clonePreset(name) {
+        var base = PRESETS['frigate'];
+        var patch = PRESETS[name] || {};
+        var merged = {};
+        Object.keys(base).forEach(function (k) { merged[k] = base[k]; });
+        Object.keys(patch).forEach(function (k) { merged[k] = patch[k]; });
+        merged.preset = name;
+        return merged;
+      }
+
+      function stripNewlines(s) {
+        return String(s == null ? '' : s).replace(/[\r\n\0]+/g, ' ').trim();
+      }
+
+      function shDoubleQuote(s) {
+        var clean = stripNewlines(s);
+        return '"' + clean.replace(/([\\"`$])/g, '\\$1') + '"';
+      }
+
+      function shSingleQuote(s) {
+        var clean = stripNewlines(s);
+        if (/^[A-Za-z0-9._:/@-]+$/.test(clean)) {
+          return clean;
+        }
+        return "'" + clean.replace(/'/g, "'\\''") + "'";
+      }
+
+      function yamlSingleQuote(s) {
+        var clean = stripNewlines(s);
+        return "'" + clean.replace(/'/g, "''") + "'";
+      }
+
+      function clampInt(val, min, max, fallback) {
+        var n = parseInt(val, 10);
+        if (isNaN(n)) return fallback;
+        if (n < min) return min;
+        if (n > max) return max;
+        return n;
+      }
+
+      function cleanScale(val) {
+        var s = stripNewlines(val);
+        if (!/^\d+(\.\d+)?$/.test(s)) return '';
+        var n = parseFloat(s);
+        return n > 0 && n <= 5 ? s : '';
+      }
+
+      function cleanTime(val, fallback) {
+        var s = stripNewlines(val);
+        return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : fallback;
+      }
+
+      function cleanRotation(val) {
+        var s = stripNewlines(val);
+        return VALID_ROTATIONS[s] ? s : '';
+      }
+
+      function parsePlaylistUrls(raw) {
+        return String(raw || '')
+          .split(/\r?\n/)
+          .map(function (line) { return stripNewlines(line); })
+          .filter(function (line) { return line.length > 0; });
+      }
+
+      function isUnifiRtsps(url) {
+        return /^rtsps:\/\/[^/\s]+:7441\/.+enableSrtp/i.test(stripNewlines(url));
+      }
+
+      function convertUnifiRtsps(url) {
+        return stripNewlines(url)
+          .replace(/^rtsps:\/\//i, 'rtsp://')
+          .replace(/:7441\//, ':7447/')
+          .replace(/[?&]enableSrtp(?:=[^&]*)?/i, '')
+          .replace(/\?$/, '');
+      }
+
+      function looksLikeFrigateUrl(url) {
+        return /frigate|#birdseye|[?&](?:group=)?birdseye\b|:5000\b|:8971\b/i.test(String(url || ''));
+      }
+
+      function isFrigateActive(s) {
+        var hasChrome = (s.mode1 === 'chrome') || (s.dualEnabled && s.mode2 === 'chrome');
+        if (!hasChrome) return false;
+        if (s.preset === 'frigate' || s.preset === 'dual-hdmi') return true;
+        if (s.mode1 === 'chrome') {
+          if (s.playlistEnabled) {
+            var list = parsePlaylistUrls(s.playlistUrls);
+            if (list.some(looksLikeFrigateUrl)) return true;
+          } else if (looksLikeFrigateUrl(s.url1)) {
+            return true;
+          }
+        }
+        if (s.dualEnabled && s.mode2 === 'chrome' && looksLikeFrigateUrl(s.url2)) {
+          return true;
+        }
+        return false;
+      }
+
+      function getEffectiveUrls(s) {
+        var list = (s.mode1 === 'chrome' && s.playlistEnabled) ? parsePlaylistUrls(s.playlistUrls) : [];
+        var primaryUrl = list.length > 0
+          ? list[0]
+          : (stripNewlines(s.url1) || (s.mode1 === 'vlc' ? 'rtsp://192.168.1.1:7447/CAMERA_TOKEN' : 'http://frigate.local:5000/#birdseye'));
+        var url2 = stripNewlines(s.url2) || (s.mode2 === 'vlc' ? 'rtsp://frigate.local:8554/front_door' : 'http://homeassistant.local:8123/lovelace/wall-panel');
+        return {
+          primaryUrl: primaryUrl,
+          playlist: list.length >= 2 ? list : [],
+          url2: url2
+        };
+      }
+
+      function hasAdvancedOptions(s) {
+        var urls = getEffectiveUrls(s);
+        var frigateActive = isFrigateActive(s);
+        if (urls.playlist.length >= 2) return true;
+        if (s.mode1 === 'chrome' && cleanScale(s.chromeScale)) return true;
+        if (cleanRotation(s.rotation1)) return true;
+        if (s.blankEnabled) return true;
+        if (clampInt(s.maxMemMb, 0, 16384, 0) > 0) return true;
+        if (s.recycleEnabled) return true;
+        if (s.staticSignage) return true;
+        if (s.ignoreTls) return true;
+        if (frigateActive && (s.frigateHideChrome || s.frigateAuthEnabled)) return true;
+        if (s.mqttEnabled && stripNewlines(s.mqttHost)) return true;
+        if (s.remoteEnabled && stripNewlines(s.remoteUrl)) return true;
+        if (s.mode1 === 'vlc' || (s.dualEnabled && s.mode2 === 'vlc')) return true;
+        return false;
+      }
+
+      function buildConf(s) {
+        var urls = getEffectiveUrls(s);
+        var frigateActive = isFrigateActive(s);
+        var hasChrome = (s.mode1 === 'chrome') || (s.dualEnabled && s.mode2 === 'chrome');
+        var hasVlc = (s.mode1 === 'vlc') || (s.dualEnabled && s.mode2 === 'vlc');
+        var scale = cleanScale(s.chromeScale);
+        var rotation = cleanRotation(s.rotation1);
+        var maxMem = clampInt(s.maxMemMb, 0, 16384, 0);
+        var lines = [];
+
+        lines.push('# /etc/kiosk-monitor/kiosk-monitor.conf');
+        lines.push('# Apply changes: sudo systemctl reload kiosk-monitor');
+        lines.push('');
+
+        lines.push('# ---- Display 1 (primary) ------------------------------------------------');
+        lines.push('MODE=' + shDoubleQuote(s.mode1));
+        lines.push('URL=' + shDoubleQuote(urls.primaryUrl));
+        if (urls.playlist.length >= 2) {
+          lines.push('URL_LIST=' + shDoubleQuote(urls.playlist.join('|')));
+          lines.push('URL_ROTATE_INTERVAL=' + clampInt(s.rotateInterval, 5, 86400, 45));
+        }
+        lines.push('OUTPUT=' + shDoubleQuote(s.output1 || ''));
+        if (rotation) {
+          lines.push('FORCE_ROTATION=' + shDoubleQuote(rotation));
+        }
+
+        if (s.dualEnabled) {
+          lines.push('');
+          lines.push('# ---- Display 2 (secondary HDMI) -----------------------------------------');
+          lines.push('MODE2=' + shDoubleQuote(s.mode2));
+          lines.push('URL2=' + shDoubleQuote(urls.url2));
+          lines.push('OUTPUT2=' + shDoubleQuote(s.output2 || ''));
+        }
+
+        if (hasChrome && (scale || s.ignoreTls || frigateActive)) {
+          lines.push('');
+          lines.push('# ---- Chromium -----------------------------------------------------------');
+          if (scale) {
+            lines.push('CHROME_SCALE=' + shDoubleQuote(scale));
+          }
+          if (s.ignoreTls) {
+            lines.push('IGNORE_TLS_ERRORS=true');
+          }
+          if (frigateActive) {
+            var jsmpeg = (s.chromeViaJsmpeg === 'true' || s.chromeViaJsmpeg === 'false') ? s.chromeViaJsmpeg : 'auto';
+            lines.push('CHROME_VIA_JSMPEG=' + jsmpeg);
+          }
+        }
+
+        if (frigateActive && (s.frigateHideChrome || s.frigateAuthEnabled)) {
+          lines.push('');
+          lines.push('# ---- Frigate NVR Helper -------------------------------------------------');
+          if (s.frigateHideChrome) {
+            lines.push('FRIGATE_HIDE_CHROME=true');
+          }
+          if (s.frigateAuthEnabled) {
+            var credPath = stripNewlines(s.frigateCredFile) || '/etc/kiosk-monitor/frigate.cred';
+            lines.push('FRIGATE_CREDENTIALS_FILE=' + shDoubleQuote(credPath));
+          }
+        }
+
+        if (hasVlc) {
+          lines.push('');
+          lines.push('# ---- VLC Hardware RTSP --------------------------------------------------');
+          lines.push('VLC_LOOP=true');
+          lines.push('VLC_NO_AUDIO=true');
+          lines.push('VLC_RTSP_HARDENING=auto');
+          lines.push('HEALTH_RTSP=auto');
+        }
+
+        var hasStability = s.staticSignage || maxMem > 0 || s.recycleEnabled || s.blankEnabled;
+        if (hasStability) {
+          lines.push('');
+          lines.push('# ---- Power & Stability Guards -------------------------------------------');
+          if (s.staticSignage) {
+            lines.push('STALL_RETRIES=0');
+          }
+          if (maxMem > 0) {
+            lines.push('INSTANCE_MAX_MEM_MB=' + maxMem);
+          }
+          if (s.recycleEnabled) {
+            lines.push('RESTART_SCHEDULE=' + shDoubleQuote(cleanTime(s.restartSchedule, '04:00')));
+          }
+          if (s.blankEnabled) {
+            lines.push('DISPLAY_OFF_AT=' + shDoubleQuote(cleanTime(s.displayOffAt, '23:00')));
+            lines.push('DISPLAY_ON_AT=' + shDoubleQuote(cleanTime(s.displayOnAt, '06:30')));
+          }
+        }
+
+        if (s.mqttEnabled && stripNewlines(s.mqttHost)) {
+          var mPort = clampInt(s.mqttPort, 1, 65535, s.mqttTls ? 8883 : 1883);
+          var mUser = stripNewlines(s.mqttUser);
+          var mPassFile = stripNewlines(s.mqttPasswordFile);
+          lines.push('');
+          lines.push('# ---- Home Assistant MQTT Auto-Discovery (v6.17.0) -----------------------');
+          lines.push('MQTT_HOST=' + shDoubleQuote(s.mqttHost));
+          lines.push('MQTT_PORT=' + shDoubleQuote(String(mPort)));
+          lines.push('MQTT_TLS=' + shDoubleQuote(s.mqttTls ? 'true' : 'false'));
+          if (mUser) {
+            lines.push('MQTT_USER=' + shDoubleQuote(mUser));
+          }
+          if (mPassFile) {
+            lines.push('MQTT_PASSWORD_FILE=' + shDoubleQuote(mPassFile));
+          }
+          lines.push('MQTT_DISCOVERY_PREFIX="homeassistant"');
+          lines.push('MQTT_ALLOW_COMMANDS=' + shDoubleQuote(s.mqttAllowCommands ? 'true' : 'false'));
+          lines.push('MQTT_ALLOW_NAVIGATE=' + shDoubleQuote((s.mqttAllowCommands && s.mqttAllowNavigate) ? 'true' : 'false'));
+        }
+
+        if (s.remoteEnabled && stripNewlines(s.remoteUrl)) {
+          var rUrl = stripNewlines(s.remoteUrl);
+          var rInterval = clampInt(s.remoteInterval, 0, 86400, 300);
+          if (rInterval > 0 && rInterval < 60) rInterval = 60;
+          var rAuth = stripNewlines(s.remoteAuthFile);
+          lines.push('');
+          lines.push('# ---- Pull-Based Remote Fleet Config -------------------------------------');
+          lines.push('REMOTE_CONFIG_URL=' + shDoubleQuote(rUrl));
+          lines.push('REMOTE_CONFIG_INTERVAL=' + rInterval);
+          if (rAuth) {
+            lines.push('REMOTE_CONFIG_AUTH_FILE=' + shDoubleQuote(rAuth));
+          }
+          if (/^http:\/\//i.test(rUrl)) {
+            lines.push('REMOTE_CONFIG_ALLOW_INSECURE_HTTP=true');
+          } else {
+            lines.push('REMOTE_CONFIG_ALLOW_INSECURE_HTTP=false');
+          }
+        }
+
+        return lines.join('\n') + '\n';
+      }
+
+      function buildSecretReminders(s) {
+        var frigateActive = isFrigateActive(s);
+        var hints = [];
+        if (frigateActive && s.frigateAuthEnabled) {
+          var fPath = stripNewlines(s.frigateCredFile) || '/etc/kiosk-monitor/frigate.cred';
+          var fSafe = fPath.replace(/'/g, '');
+          hints.push('# Create Frigate credentials file (readable by desktop user, mode 0640):');
+          hints.push('# sudo sh -c \'umask 027 && printf "FRIGATE_USER=kiosk\\nFRIGATE_PASSWORD=CHANGE_ME\\n" > ' + fSafe + ' && chown root:"${SUDO_USER:-pi}" ' + fSafe + '\'');
+        }
+        if (s.mqttEnabled && stripNewlines(s.mqttHost) && stripNewlines(s.mqttPasswordFile)) {
+          var mPath = stripNewlines(s.mqttPasswordFile);
+          var mSafe = mPath.replace(/'/g, '');
+          hints.push('# Create MQTT password file (readable by desktop user, mode 0640):');
+          hints.push('# sudo sh -c \'umask 027 && printf "CHANGE_ME_MQTT_PASSWORD\\n" > ' + mSafe + ' && chown root:"${SUDO_USER:-pi}" ' + mSafe + '\'');
+        }
+        if (s.remoteEnabled && stripNewlines(s.remoteUrl) && stripNewlines(s.remoteAuthFile)) {
+          var rPath = stripNewlines(s.remoteAuthFile);
+          var rSafe = rPath.replace(/'/g, '');
+          hints.push('# Create remote config auth header file (readable by desktop user, mode 0640):');
+          hints.push('# sudo sh -c \'umask 027 && printf "Authorization: Bearer CHANGE_ME\\n" > ' + rSafe + ' && chown root:"${SUDO_USER:-pi}" ' + rSafe + '\'');
+        }
+        return hints;
+      }
+
+      function buildInstallCommand(s, method) {
+        var urls = getEffectiveUrls(s);
+        var advanced = hasAdvancedOptions(s);
+        var frigateActive = isFrigateActive(s);
+        var out = [];
+
+        if (!advanced) {
+          var flags = ['--install', '--mode', shSingleQuote(s.mode1), '--url', shSingleQuote(urls.primaryUrl)];
+          if (s.output1) flags.push('--output', shSingleQuote(s.output1));
+          if (s.dualEnabled) {
+            flags.push('--mode2', shSingleQuote(s.mode2), '--url2', shSingleQuote(urls.url2));
+            if (s.output2) flags.push('--output2', shSingleQuote(s.output2));
+          }
+          if (frigateActive && s.chromeViaJsmpeg === 'true') flags.push('--chrome-via-jsmpeg');
+          if (frigateActive && s.chromeViaJsmpeg === 'false') flags.push('--no-chrome-via-jsmpeg');
+
+          if (method === 'deb') {
+            out.push('VER=$(curl -fsSL ' + RELEASES_API_URL + ' \\');
+            out.push('  | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])")');
+            out.push('curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb"');
+            out.push('sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb"');
+            out.push('sudo kiosk-monitor ' + flags.join(' '));
+          } else {
+            out.push('curl -fsSL ' + RAW_INSTALL_URL + ' \\');
+            out.push('  | sudo bash -s -- ' + flags.join(' '));
+          }
+          return out.join('\n') + '\n';
+        }
+
+        var conf = buildConf(s).trimEnd();
+        var heredocMarker = conf.indexOf('KIOSK_CONF_EOF') === -1 ? 'KIOSK_CONF_EOF' : 'KIOSK_MONITOR_CONF_END';
+        var hints = buildSecretReminders(s);
+
+        if (method === 'deb') {
+          out.push('# 1. Download & install the latest .deb release');
+          out.push('VER=$(curl -fsSL ' + RELEASES_API_URL + ' \\');
+          out.push('  | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])")');
+          out.push('curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb"');
+          out.push('sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb"');
+          out.push('');
+          out.push('# 2. Write /etc/kiosk-monitor/kiosk-monitor.conf');
+          out.push('sudo install -d -m 0755 /etc/kiosk-monitor');
+          out.push("sudo tee /etc/kiosk-monitor/kiosk-monitor.conf > /dev/null <<'" + heredocMarker + "'");
+          out.push(conf);
+          out.push(heredocMarker);
+          if (hints.length) {
+            out.push('');
+            hints.forEach(function (h) { out.push(h); });
+          }
+          out.push('');
+          out.push('# 3. Enable & start the systemd watchdog');
+          out.push('sudo kiosk-monitor --install --no-interactive');
+        } else {
+          out.push('# 1. Write /etc/kiosk-monitor/kiosk-monitor.conf');
+          out.push('sudo install -d -m 0755 /etc/kiosk-monitor');
+          out.push("sudo tee /etc/kiosk-monitor/kiosk-monitor.conf > /dev/null <<'" + heredocMarker + "'");
+          out.push(conf);
+          out.push(heredocMarker);
+          if (hints.length) {
+            out.push('');
+            hints.forEach(function (h) { out.push(h); });
+          }
+          out.push('');
+          out.push('# 2. Install kiosk-monitor and start the systemd service');
+          out.push('curl -fsSL ' + RAW_INSTALL_URL + ' \\');
+          out.push('  | sudo bash -s -- --install --no-interactive');
+        }
+
+        return out.join('\n') + '\n';
+      }
+
+      function indentYamlBlock(text, spaces) {
+        var pad = new Array(spaces + 1).join(' ');
+        return text.trimEnd().split('\n').map(function (line) {
+          return line.length ? pad + line : '';
+        }).join('\n');
+      }
+
+      function buildCloudInit(s) {
+        var conf = buildConf(s);
+        var frigateActive = isFrigateActive(s);
+        var lines = [
+          '#cloud-config',
+          '# Raspberry Pi OS trixie (64-bit Desktop) — zero-SSH kiosk-monitor provisioning',
+          '# Use in Raspberry Pi Imager (Customisation) or save to /boot/firmware/user-data',
+          'package_update: true',
+          'packages:',
+          '  - curl',
+          '  - wlrctl',
+          '  - whiptail',
+          '',
+          'write_files:',
+          '  - path: /etc/kiosk-monitor/kiosk-monitor.conf',
+          '    owner: root:root',
+          "    permissions: '0644'",
+          '    content: |',
+          indentYamlBlock(conf, 6)
+        ];
+
+        if (frigateActive && s.frigateAuthEnabled) {
+          var fPath = stripNewlines(s.frigateCredFile) || '/etc/kiosk-monitor/frigate.cred';
+          lines.push('  - path: ' + yamlSingleQuote(fPath));
+          lines.push('    owner: root:pi');
+          lines.push("    permissions: '0640'");
+          lines.push('    content: |');
+          lines.push('      FRIGATE_USER="kiosk"');
+          lines.push('      FRIGATE_PASSWORD="CHANGE_ME"');
+        }
+
+        if (s.mqttEnabled && stripNewlines(s.mqttHost) && stripNewlines(s.mqttPasswordFile)) {
+          var mPath = stripNewlines(s.mqttPasswordFile);
+          lines.push('  - path: ' + yamlSingleQuote(mPath));
+          lines.push('    owner: root:pi');
+          lines.push("    permissions: '0640'");
+          lines.push('    content: |');
+          lines.push('      CHANGE_ME_MQTT_PASSWORD');
+        }
+
+        if (s.remoteEnabled && stripNewlines(s.remoteUrl) && stripNewlines(s.remoteAuthFile)) {
+          var rPath = stripNewlines(s.remoteAuthFile);
+          lines.push('  - path: ' + yamlSingleQuote(rPath));
+          lines.push('    owner: root:pi');
+          lines.push("    permissions: '0640'");
+          lines.push('    content: |');
+          lines.push('      Authorization: Bearer CHANGE_ME');
+        }
+
+        lines.push('');
+        lines.push('runcmd:');
+        lines.push('  - raspi-config nonint do_boot_behaviour B4');
+        lines.push('  - [bash, -c, "curl -fsSL --retry 5 --retry-delay 5 ' + RAW_INSTALL_URL + ' | bash -s -- --install --no-interactive"]');
+
+        return lines.join('\n') + '\n';
+      }
+
+      // Expose pure builders on window for automated verification
+      window.KioskConfigBuilder = {
+        PRESETS: PRESETS,
+        clonePreset: clonePreset,
+        buildConf: buildConf,
+        buildInstallCommand: buildInstallCommand,
+        buildCloudInit: buildCloudInit
+      };
+
+      // DOM bindings (guarded so script can also run cleanly in headless test harnesses)
+      if (typeof document === 'undefined' || !document.getElementById('output-code')) {
+        return;
+      }
+
+      var el = {
+        heroCmd: document.getElementById('hero-install-cmd'),
+        heroCopyBtn: document.getElementById('hero-copy-btn'),
+        presetBar: document.getElementById('preset-bar'),
+        resetBtn: document.getElementById('reset-builder-btn'),
+        mode1Chrome: document.getElementById('mode1-chrome'),
+        mode1Vlc: document.getElementById('mode1-vlc'),
+        playlistToggleWrap: document.getElementById('playlist-toggle-wrap'),
+        playlistEnabled: document.getElementById('playlistEnabled'),
+        url1SingleWrap: document.getElementById('url1-single-wrap'),
+        url1PlaylistWrap: document.getElementById('url1-playlist-wrap'),
+        url1Label: document.getElementById('url1-label'),
+        url1: document.getElementById('url1'),
+        playlistUrls: document.getElementById('playlistUrls'),
+        rotateInterval: document.getElementById('rotateInterval'),
+        unifiWarn1: document.getElementById('unifi-warn-1'),
+        fixUnifi1: document.getElementById('fix-unifi-1'),
+        output1: document.getElementById('output1'),
+        scale1Wrap: document.getElementById('scale1-wrap'),
+        chromeScale: document.getElementById('chromeScale'),
+        rotation1: document.getElementById('rotation1'),
+        dualHead: document.getElementById('dual-head'),
+        dualEnabled: document.getElementById('dualEnabled'),
+        dualBody: document.getElementById('dual-body'),
+        mode2Chrome: document.getElementById('mode2-chrome'),
+        mode2Vlc: document.getElementById('mode2-vlc'),
+        url2: document.getElementById('url2'),
+        unifiWarn2: document.getElementById('unifi-warn-2'),
+        fixUnifi2: document.getElementById('fix-unifi-2'),
+        output2: document.getElementById('output2'),
+        frigateCard: document.getElementById('frigate-card'),
+        frigateHideChrome: document.getElementById('frigateHideChrome'),
+        chromeViaJsmpeg: document.getElementById('chromeViaJsmpeg'),
+        frigateAuthEnabled: document.getElementById('frigateAuthEnabled'),
+        frigateAuthWrap: document.getElementById('frigate-auth-wrap'),
+        frigateCredFile: document.getElementById('frigateCredFile'),
+        blankEnabled: document.getElementById('blankEnabled'),
+        blankTimesWrap: document.getElementById('blank-times-wrap'),
+        displayOffAt: document.getElementById('displayOffAt'),
+        displayOnAt: document.getElementById('displayOnAt'),
+        maxMemMb: document.getElementById('maxMemMb'),
+        recycleEnabled: document.getElementById('recycleEnabled'),
+        restartSchedule: document.getElementById('restartSchedule'),
+        staticSignage: document.getElementById('staticSignage'),
+        ignoreTls: document.getElementById('ignoreTls'),
+        mqttHead: document.getElementById('mqtt-head'),
+        mqttEnabled: document.getElementById('mqttEnabled'),
+        mqttBody: document.getElementById('mqtt-body'),
+        mqttHost: document.getElementById('mqttHost'),
+        mqttPort: document.getElementById('mqttPort'),
+        mqttUser: document.getElementById('mqttUser'),
+        mqttPasswordFile: document.getElementById('mqttPasswordFile'),
+        mqttTls: document.getElementById('mqttTls'),
+        mqttAllowCommands: document.getElementById('mqttAllowCommands'),
+        mqttAllowNavigate: document.getElementById('mqttAllowNavigate'),
+        mqttNavRow: document.getElementById('mqtt-nav-row'),
+        remoteHead: document.getElementById('remote-head'),
+        remoteEnabled: document.getElementById('remoteEnabled'),
+        remoteBody: document.getElementById('remote-body'),
+        remoteUrl: document.getElementById('remoteUrl'),
+        remoteInterval: document.getElementById('remoteInterval'),
+        remoteAuthFile: document.getElementById('remoteAuthFile'),
+        remoteHttpWarn: document.getElementById('remote-http-warn'),
+        outputFilename: document.getElementById('output-filename'),
+        installMethodSwitch: document.getElementById('install-method-switch'),
+        outputCode: document.getElementById('output-code'),
+        panelOutput: document.getElementById('panel-output'),
+        summaryChips: document.getElementById('summary-chips'),
+        copyBtn: document.getElementById('copy-output-btn'),
+        downloadBtn: document.getElementById('download-output-btn')
+      };
+
+      function copyText(text, btn) {
+        function flash() {
+          var prev = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(function () { btn.textContent = prev; }, 1600);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(flash).catch(function () {
+            fallbackCopy(text, flash);
+          });
+        } else {
+          fallbackCopy(text, flash);
+        }
+      }
+
+      function fallbackCopy(text, cb) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        cb();
+      }
+
+      function downloadFile(filename, content) {
+        var blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      }
+
+      function syncFormFromState() {
+        el.mode1Chrome.classList.toggle('active', state.mode1 === 'chrome');
+        el.mode1Vlc.classList.toggle('active', state.mode1 === 'vlc');
+        el.playlistEnabled.checked = !!state.playlistEnabled;
+        el.url1.value = state.url1;
+        el.playlistUrls.value = state.playlistUrls;
+        el.rotateInterval.value = state.rotateInterval;
+        el.output1.value = state.output1;
+        el.chromeScale.value = state.chromeScale;
+        el.rotation1.value = state.rotation1;
+
+        el.dualEnabled.checked = !!state.dualEnabled;
+        el.mode2Chrome.classList.toggle('active', state.mode2 === 'chrome');
+        el.mode2Vlc.classList.toggle('active', state.mode2 === 'vlc');
+        el.url2.value = state.url2;
+        el.output2.value = state.output2;
+
+        el.frigateHideChrome.checked = !!state.frigateHideChrome;
+        el.chromeViaJsmpeg.value = state.chromeViaJsmpeg;
+        el.frigateAuthEnabled.checked = !!state.frigateAuthEnabled;
+        el.frigateCredFile.value = state.frigateCredFile;
+
+        el.blankEnabled.checked = !!state.blankEnabled;
+        el.displayOffAt.value = state.displayOffAt;
+        el.displayOnAt.value = state.displayOnAt;
+        el.maxMemMb.value = state.maxMemMb;
+        el.recycleEnabled.checked = !!state.recycleEnabled;
+        el.restartSchedule.value = state.restartSchedule;
+        el.staticSignage.checked = !!state.staticSignage;
+        el.ignoreTls.checked = !!state.ignoreTls;
+
+        el.mqttEnabled.checked = !!state.mqttEnabled;
+        el.mqttHost.value = state.mqttHost;
+        el.mqttPort.value = state.mqttPort;
+        el.mqttUser.value = state.mqttUser;
+        el.mqttPasswordFile.value = state.mqttPasswordFile;
+        el.mqttTls.checked = !!state.mqttTls;
+        el.mqttAllowCommands.checked = !!state.mqttAllowCommands;
+        el.mqttAllowNavigate.checked = !!state.mqttAllowNavigate;
+
+        el.remoteEnabled.checked = !!state.remoteEnabled;
+        el.remoteUrl.value = state.remoteUrl;
+        el.remoteInterval.value = state.remoteInterval;
+        el.remoteAuthFile.value = state.remoteAuthFile;
+
+        var buttons = el.presetBar.querySelectorAll('.preset-btn');
+        for (var i = 0; i < buttons.length; i++) {
+          buttons[i].classList.toggle('active', buttons[i].getAttribute('data-preset') === state.preset);
+        }
+      }
+
+      function renderVisibilityAndOutput() {
+        var isChrome1 = state.mode1 === 'chrome';
+        var showPlaylist = isChrome1 && state.playlistEnabled;
+
+        el.playlistToggleWrap.classList.toggle('hidden', !isChrome1);
+        el.scale1Wrap.classList.toggle('hidden', !isChrome1);
+        el.url1SingleWrap.classList.toggle('hidden', showPlaylist);
+        el.url1PlaylistWrap.classList.toggle('hidden', !showPlaylist);
+        el.url1Label.textContent = isChrome1 ? 'Target URL' : 'RTSP / Stream URL';
+        el.url1.placeholder = isChrome1 ? 'http://frigate.local:5000/#birdseye' : 'rtsp://192.168.1.1:7447/CAMERA_TOKEN';
+
+        el.unifiWarn1.classList.toggle('hidden', !(state.mode1 === 'vlc' && isUnifiRtsps(state.url1)));
+        el.unifiWarn2.classList.toggle('hidden', !(state.dualEnabled && state.mode2 === 'vlc' && isUnifiRtsps(state.url2)));
+
+        el.dualBody.classList.toggle('hidden', !state.dualEnabled);
+        el.dualHead.classList.toggle('collapsed-head', !state.dualEnabled);
+
+        var frigateOn = isFrigateActive(state);
+        el.frigateCard.classList.toggle('hidden', !frigateOn);
+        el.frigateAuthWrap.classList.toggle('hidden', !state.frigateAuthEnabled);
+
+        el.blankTimesWrap.classList.toggle('hidden', !state.blankEnabled);
+        el.restartSchedule.disabled = !state.recycleEnabled;
+
+        el.mqttBody.classList.toggle('hidden', !state.mqttEnabled);
+        el.mqttHead.classList.toggle('collapsed-head', !state.mqttEnabled);
+        el.mqttNavRow.classList.toggle('hidden', !state.mqttAllowCommands);
+
+        el.remoteBody.classList.toggle('hidden', !state.remoteEnabled);
+        el.remoteHead.classList.toggle('collapsed-head', !state.remoteEnabled);
+        el.remoteHttpWarn.classList.toggle('hidden', !(state.remoteEnabled && /^http:\/\//i.test(stripNewlines(state.remoteUrl))));
+
+        // Output tabs
+        var content = '';
+        var filename = '';
+        if (activeTab === 'install') {
+          content = buildInstallCommand(state, installMethod);
+          filename = installMethod === 'deb' ? 'install-kiosk-monitor-deb.sh' : 'install-kiosk-monitor.sh';
+          el.installMethodSwitch.classList.remove('hidden');
+          el.panelOutput.setAttribute('aria-labelledby', 'tab-install');
+        } else if (activeTab === 'conf') {
+          content = buildConf(state);
+          filename = 'kiosk-monitor.conf';
+          el.installMethodSwitch.classList.add('hidden');
+          el.panelOutput.setAttribute('aria-labelledby', 'tab-conf');
+        } else {
+          content = buildCloudInit(state);
+          filename = 'user-data';
+          el.installMethodSwitch.classList.add('hidden');
+          el.panelOutput.setAttribute('aria-labelledby', 'tab-cloudinit');
+        }
+
+        el.outputFilename.textContent = filename;
+        el.outputCode.textContent = content;
+
+        // Live summary chips
+        var chips = [];
+        chips.push({ text: 'D1: ' + state.mode1 + (state.output1 ? '@' + state.output1 : '@auto'), cls: 'on' });
+        if (state.dualEnabled) {
+          chips.push({ text: 'D2: ' + state.mode2 + (state.output2 ? '@' + state.output2 : '@auto'), cls: 'cy' });
+        }
+        var urls = getEffectiveUrls(state);
+        if (urls.playlist.length >= 2) {
+          chips.push({ text: 'Playlist (' + urls.playlist.length + ')', cls: 'cy' });
+        }
+        if (state.mqttEnabled && stripNewlines(state.mqttHost)) {
+          chips.push({ text: 'HA MQTT', cls: 'on' });
+        }
+        if (state.remoteEnabled && stripNewlines(state.remoteUrl)) {
+          chips.push({ text: 'Fleet Sync', cls: 'cy' });
+        }
+        if (state.blankEnabled) {
+          chips.push({ text: 'Blank ' + cleanTime(state.displayOffAt, '23:00') + '-' + cleanTime(state.displayOnAt, '06:30'), cls: '' });
+        }
+        if (clampInt(state.maxMemMb, 0, 16384, 0) > 0) {
+          chips.push({ text: 'RSS ' + clampInt(state.maxMemMb, 0, 16384, 0) + 'MiB', cls: '' });
+        }
+        el.summaryChips.innerHTML = '';
+        chips.forEach(function (c) {
+          var span = document.createElement('span');
+          span.className = 'chip' + (c.cls ? ' ' + c.cls : '');
+          span.textContent = c.text;
+          el.summaryChips.appendChild(span);
+        });
+      }
+
+      function markCustomPreset() {
+        state.preset = '';
+        var buttons = el.presetBar.querySelectorAll('.preset-btn');
+        for (var i = 0; i < buttons.length; i++) {
+          buttons[i].classList.remove('active');
+        }
+      }
+
+      // Hero quick-install tabs
+      var heroTabs = document.querySelectorAll('[data-hero-install]');
+      var heroMethod = 'curl';
+      for (var h = 0; h < heroTabs.length; h++) {
+        heroTabs[h].addEventListener('click', function () {
+          heroMethod = this.getAttribute('data-hero-install');
+          for (var j = 0; j < heroTabs.length; j++) {
+            var active = heroTabs[j] === this;
+            heroTabs[j].classList.toggle('active', active);
+            heroTabs[j].setAttribute('aria-selected', active ? 'true' : 'false');
+          }
+          el.heroCmd.textContent = HERO_COMMANDS[heroMethod];
+        });
+      }
+      el.heroCopyBtn.addEventListener('click', function () {
+        copyText(HERO_COMMANDS[heroMethod], el.heroCopyBtn);
+      });
+
+      // Preset clicks
+      el.presetBar.addEventListener('click', function (ev) {
+        var btn = ev.target.closest('.preset-btn');
+        if (!btn) return;
+        var name = btn.getAttribute('data-preset');
+        state = clonePreset(name);
+        syncFormFromState();
+        renderVisibilityAndOutput();
+      });
+
+      el.resetBtn.addEventListener('click', function () {
+        state = clonePreset('frigate');
+        syncFormFromState();
+        renderVisibilityAndOutput();
+      });
+
+      // Mode segmented buttons
+      [el.mode1Chrome, el.mode1Vlc].forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          state.mode1 = this.getAttribute('data-mode1');
+          markCustomPreset();
+          el.mode1Chrome.classList.toggle('active', state.mode1 === 'chrome');
+          el.mode1Vlc.classList.toggle('active', state.mode1 === 'vlc');
+          renderVisibilityAndOutput();
+        });
+      });
+
+      [el.mode2Chrome, el.mode2Vlc].forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          state.mode2 = this.getAttribute('data-mode2');
+          markCustomPreset();
+          el.mode2Chrome.classList.toggle('active', state.mode2 === 'chrome');
+          el.mode2Vlc.classList.toggle('active', state.mode2 === 'vlc');
+          renderVisibilityAndOutput();
+        });
+      });
+
+      // Input listeners
+      function bindInput(node, key, isCheckbox) {
+        var evt = (isCheckbox || node.tagName === 'SELECT') ? 'change' : 'input';
+        node.addEventListener(evt, function () {
+          state[key] = isCheckbox ? node.checked : node.value;
+          markCustomPreset();
+          renderVisibilityAndOutput();
+        });
+      }
+
+      bindInput(el.playlistEnabled, 'playlistEnabled', true);
+      bindInput(el.url1, 'url1', false);
+      bindInput(el.playlistUrls, 'playlistUrls', false);
+      bindInput(el.rotateInterval, 'rotateInterval', false);
+      bindInput(el.output1, 'output1', false);
+      bindInput(el.chromeScale, 'chromeScale', false);
+      bindInput(el.rotation1, 'rotation1', false);
+      bindInput(el.dualEnabled, 'dualEnabled', true);
+      bindInput(el.url2, 'url2', false);
+      bindInput(el.output2, 'output2', false);
+      bindInput(el.frigateHideChrome, 'frigateHideChrome', true);
+      bindInput(el.chromeViaJsmpeg, 'chromeViaJsmpeg', false);
+      bindInput(el.frigateCredFile, 'frigateCredFile', false);
+      bindInput(el.blankEnabled, 'blankEnabled', true);
+      bindInput(el.displayOffAt, 'displayOffAt', false);
+      bindInput(el.displayOnAt, 'displayOnAt', false);
+      bindInput(el.maxMemMb, 'maxMemMb', false);
+      bindInput(el.recycleEnabled, 'recycleEnabled', true);
+      bindInput(el.restartSchedule, 'restartSchedule', false);
+      bindInput(el.staticSignage, 'staticSignage', true);
+      bindInput(el.ignoreTls, 'ignoreTls', true);
+      bindInput(el.mqttEnabled, 'mqttEnabled', true);
+      bindInput(el.mqttHost, 'mqttHost', false);
+      bindInput(el.mqttPort, 'mqttPort', false);
+      bindInput(el.mqttUser, 'mqttUser', false);
+      bindInput(el.mqttPasswordFile, 'mqttPasswordFile', false);
+      bindInput(el.mqttAllowCommands, 'mqttAllowCommands', true);
+      bindInput(el.mqttAllowNavigate, 'mqttAllowNavigate', true);
+      bindInput(el.remoteEnabled, 'remoteEnabled', true);
+      bindInput(el.remoteUrl, 'remoteUrl', false);
+      bindInput(el.remoteInterval, 'remoteInterval', false);
+      bindInput(el.remoteAuthFile, 'remoteAuthFile', false);
+
+      // Smart convenience: Frigate :8971 toggle enables IGNORE_TLS_ERRORS & adjusts default port
+      el.frigateAuthEnabled.addEventListener('change', function () {
+        state.frigateAuthEnabled = el.frigateAuthEnabled.checked;
+        if (state.frigateAuthEnabled) {
+          if (!state.ignoreTls) {
+            state.ignoreTls = true;
+            el.ignoreTls.checked = true;
+          }
+          if (state.url1 === 'http://frigate.local:5000/#birdseye') {
+            state.url1 = 'https://frigate.local:8971/#birdseye';
+            el.url1.value = state.url1;
+          }
+        } else if (state.url1 === 'https://frigate.local:8971/#birdseye') {
+          state.url1 = 'http://frigate.local:5000/#birdseye';
+          el.url1.value = state.url1;
+        }
+        markCustomPreset();
+        renderVisibilityAndOutput();
+      });
+
+      // Smart convenience: MQTT TLS toggle flips default port 1883 <-> 8883
+      el.mqttTls.addEventListener('change', function () {
+        state.mqttTls = el.mqttTls.checked;
+        if (state.mqttTls && String(state.mqttPort) === '1883') {
+          state.mqttPort = '8883';
+          el.mqttPort.value = '8883';
+        } else if (!state.mqttTls && String(state.mqttPort) === '8883') {
+          state.mqttPort = '1883';
+          el.mqttPort.value = '1883';
+        }
+        markCustomPreset();
+        renderVisibilityAndOutput();
+      });
+
+      // UniFi RTSPS -> RTSP 1-click fix
+      el.fixUnifi1.addEventListener('click', function () {
+        state.url1 = convertUnifiRtsps(state.url1);
+        el.url1.value = state.url1;
+        renderVisibilityAndOutput();
+      });
+
+      el.fixUnifi2.addEventListener('click', function () {
+        state.url2 = convertUnifiRtsps(state.url2);
+        el.url2.value = state.url2;
+        renderVisibilityAndOutput();
+      });
+
+      // Output tab switching
+      var outTabs = document.querySelectorAll('.output-tab');
+      for (var t = 0; t < outTabs.length; t++) {
+        outTabs[t].addEventListener('click', function () {
+          activeTab = this.getAttribute('data-tab');
+          for (var j = 0; j < outTabs.length; j++) {
+            outTabs[j].setAttribute('aria-selected', outTabs[j] === this ? 'true' : 'false');
+          }
+          renderVisibilityAndOutput();
+        });
+      }
+
+      // Install method switching inside Tab 1
+      var methodBtns = el.installMethodSwitch.querySelectorAll('[data-install-method]');
+      for (var m = 0; m < methodBtns.length; m++) {
+        methodBtns[m].addEventListener('click', function () {
+          installMethod = this.getAttribute('data-install-method');
+          for (var j = 0; j < methodBtns.length; j++) {
+            methodBtns[j].classList.toggle('active', methodBtns[j] === this);
+          }
+          renderVisibilityAndOutput();
+        });
+      }
+
+      el.copyBtn.addEventListener('click', function () {
+        copyText(el.outputCode.textContent, el.copyBtn);
+      });
+
+      el.downloadBtn.addEventListener('click', function () {
+        downloadFile(el.outputFilename.textContent, el.outputCode.textContent);
+      });
+
+      // Initial render
+      syncFormFromState();
+      renderVisibilityAndOutput();
+    })();
+  </script>
+</body>
+</html>

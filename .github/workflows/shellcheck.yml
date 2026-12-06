@@ -32,6 +32,7 @@ jobs:
           bash -n kiosk-monitor.conf.sample
           bash -n kiosk-monitor.bash-completion
           bash -n docs/media/record-tui.sh
+          bash -n packaging/build-deb.sh
           for f in tests/*.sh; do
             [[ -f "$f" ]] && bash -n "$f"
           done
@@ -39,7 +40,7 @@ jobs:
       - name: ShellCheck
         run: |
           shellcheck -x -S warning kiosk-monitor.sh
-          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh
+          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh packaging/build-deb.sh
           shellcheck -x -S warning tests/*.sh
 
       - name: Embedded Python syntax check

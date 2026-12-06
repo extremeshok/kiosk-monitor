@@ -35,7 +35,7 @@ VERBOSE=1 ./tests/run.sh             # show every PASS line
 ./tests/run.sh test_url_*.sh         # subset (passes globs through)
 ```
 
-Verified on macOS arm64 (workstation) and Raspberry Pi 5 aarch64 / Raspberry Pi OS trixie (production target): 18 test files, 894 assertions as of v6.16.0.
+Verified on macOS arm64 (workstation) and Raspberry Pi 5 aarch64 / Raspberry Pi OS trixie (production target): 19 test files, 1,101 assertions as of v6.17.0.
 
 ## Reporting Issues & Discussions
 

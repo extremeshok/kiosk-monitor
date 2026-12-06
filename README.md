@@ -11,7 +11,7 @@
 **Turn any Raspberry Pi into a zero-maintenance, self-healing 24/7 kiosk across one or two HDMI displays.**<br>
 Built for **Frigate NVR**, **UniFi Protect**, **go2rtc / MediaMTX / Blue Iris / Viseron / Scrypted**, **Home Assistant**, **Grafana / Uptime Kuma**, and **fleet digital signage** — on stock Raspberry Pi OS (Wayland `labwc` first, X11 fallback retained).
 
-[Quick Install](#quick-install) · [Recipes & Guides](#guides--recipes) · [Why kiosk-monitor?](#why-kiosk-monitor) · [Interactive TUI](#interactive-configuration) · [Configuration](#configuration--etckiosk-monitorkiosk-monitorconf) · [Discussions](https://github.com/extremeshok/kiosk-monitor/discussions)
+[Config & Install Builder](https://extremeshok.github.io/kiosk-monitor/) · [Quick Install](#quick-install) · [Recipes & Guides](#guides--recipes) · [Why kiosk-monitor?](#why-kiosk-monitor) · [Interactive TUI](#interactive-configuration) · [Configuration](#configuration--etckiosk-monitorkiosk-monitorconf) · [Discussions](https://github.com/extremeshok/kiosk-monitor/discussions)
 
 </div>
 
@@ -26,20 +26,22 @@ A three-line `chromium --kiosk` autostart script works until the first network h
 - [**Frigate NVR Kiosk Guide**](docs/frigate-kiosk-guide.md) — Frigate 0.14–0.18+ routes (`/#birdseye`, `/?group=...`), MSE-freeze JSMpeg bypass, authenticated HTTPS (`:8971`), frameless walls, and `--discover-streams`.
 - [**UniFi Protect Viewport Guide**](docs/unifi-protect-guide.md) — Raspberry Pi 4/5 Viewport alternative with Integration API discovery (`--api-key-file`), hardware-decoded VLC RTSP (`:7447`), Chromium Live View, and dual-HDMI layouts.
 - [**Multi-NVR & Streaming Guide**](docs/nvr-guide.md) — setup and `--discover-streams` for **go2rtc** (`stream.html` multi-camera grids), **MediaMTX**, **Blue Iris UI3**, **Viseron**, **Scrypted NVR**, Agent DVR, ZoneMinder, and Moonfire NVR.
-- [**Home Assistant Wall Dashboard Guide**](docs/home-assistant-guide.md) — full-screen Lovelace panels, overnight screen blanking, memory limits, and live kiosk health + RAM sensors inside Home Assistant via `--status --json`.
+- [**Home Assistant Wall Dashboard Guide**](docs/home-assistant-guide.md) — zero-YAML **Home Assistant MQTT Auto-Discovery** (native status/RAM sensors, motion-triggered `wlopm` display switch, restart/next-slide buttons, doorbell camera popups with auto-return), full-screen Lovelace panels, and SSH `--status --json` fallback.
 - [**Digital Signage, Playlists & Remote Fleet Config Guide**](docs/remote-config-signage.md) — zero-flicker CDP playlist rotation (`URL_LIST`), static-poster `STALL_RETRIES=0`, and safe pull-based HTTPS fleet sync (`REMOTE_CONFIG_URL` with strict 39-key allowlist).
+- [**Zero-SSH Raspberry Pi Imager & `cloud-init` Guide**](docs/cloud-init.md) — flash pre-configured Raspberry Pi OS trixie SD cards for Frigate, Home Assistant, dual-HDMI RTSP, or `{hostname}` fleets without ever opening SSH.
 - [**Ready-to-Use Recipes**](docs/recipes.md) — copy-paste configs for Frigate, Home Assistant, UniFi Protect / multi-NVR RTSP walls, Grafana / NOC TVs, rotating playlists, and fleet signage.
 
 ## Why kiosk-monitor?
 
 | Capability | `kiosk-monitor` | DIY `chromium --kiosk` autostart | Custom OS image (e.g. FullPageOS) | Electron touch kiosks |
 | --- | :---: | :---: | :---: | :---: |
-| Installs on stock Raspberry Pi OS (no reflashing) | Yes (1 command) | Yes | No (replaces OS) | Yes |
+| Installs on stock Raspberry Pi OS (no reflashing) | Yes (1 command / `.deb` / `cloud-init`) | Yes | No (replaces OS) | Yes |
 | Wayland (`labwc`) + X11 support | **Both** | Manual | X11 / legacy-heavy | Varies |
 | Independent **dual-HDMI** supervision | **Yes** (placement-verified) | Broken on Wayland | Single display | Single display |
 | **Chromium + native HW VLC RTSP** on one Pi | **Yes** | Manual | Browser only | Browser only |
 | **Pixel-based freeze detection** per monitor | **Yes** (`grim` / `import`; `0` opt-out) | No (PID stays alive) | No | No |
 | Dead RTSP & bare-desktop (`no-window`) recovery | **Yes** (`ffprobe` + toplevel probe) | No | No | No |
+| **Home Assistant MQTT Auto-Discovery & Remote Control** | **Built-in** (sensors, `wlopm` power switch, doorbell popups) | No | No | Partial / add-on |
 | Zero-flicker **playlist rotation** (loopback CDP) | **Yes** (`URL_LIST`) | No | No | Partial |
 | Safe pull-based **remote fleet config** (allowlisted) | **Yes** (`{hostname}` + ETag) | No | No | Varies |
 | Chromium **memory-leak RSS guard** + daily recycle | **Yes** | No (OOM hangs SSH) | No | No |
@@ -57,12 +59,14 @@ flowchart LR
   D2 --> C2["Per-output checks: pixel freeze, HTTP/RTSP probe, window placement, RSS MiB"]
   C1 -->|frozen / dead / OOM| R1["Restart display 1 only"]
   C2 -->|frozen / dead / OOM| R2["Restart display 2 only"]
-  WD --> ST["--status --json · --doctor · journald"]
+  WD --> ST["--status --json · HA MQTT · --doctor · journald"]
 ```
 
 ---
 
 ## Quick install
+
+> **Prefer a visual builder?** Use the interactive [**Config & Install Builder**](https://extremeshok.github.io/kiosk-monitor/) to pick from 10 presets (Frigate, Home Assistant + MQTT, UniFi Protect, go2rtc, MediaMTX, Blue Iris, Grafana, Playlists, Dual-HDMI, Fleet) and copy ready-to-run `curl` commands, `.deb` commands, `kiosk-monitor.conf`, or Raspberry Pi Imager `cloud-init` `user-data`.
 
 ### Frigate NVR Birdseye
 ```bash
@@ -83,6 +87,18 @@ curl -fsSL https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kios
       --mode chrome --url "http://frigate.local:5000/#birdseye" --output HDMI-A-1 \
       --mode2 vlc   --url2 "rtsp://frigate.local:8554/cam1"     --output2 HDMI-A-2
 ```
+
+### Debian / Raspberry Pi OS `.deb` package
+Prefer a version-pinned `.deb` package (includes `/usr/local/bin/kiosk-monitor`, bash completion, sample config, and `man kiosk-monitor`)? Download from [GitHub Releases](https://github.com/extremeshok/kiosk-monitor/releases/latest) and install via `apt`:
+
+```bash
+curl -fsSLO https://github.com/extremeshok/kiosk-monitor/releases/download/v6.17.0/kiosk-monitor-v6.17.0-all.deb
+sudo apt install ./kiosk-monitor-v6.17.0-all.deb
+sudo kiosk-monitor --install --mode chrome --url "http://frigate.local:5000/#birdseye"
+```
+
+### Zero-SSH Raspberry Pi Imager provisioning (`cloud-init`)
+Flashing new Raspberry Pi OS trixie SD cards? Skip SSH altogether — drop a `#cloud-config` `user-data` file onto `bootfs` using [**docs/cloud-init.md**](docs/cloud-init.md) (or generate one in the [**Config & Install Builder**](https://extremeshok.github.io/kiosk-monitor/)) and your Pi boots straight into a configured kiosk.
 
 The installer:
 1. Auto-detects the desktop user (or pass `--gui-user USER`).
@@ -126,7 +142,7 @@ Global options accepted before or after any subcommand:
 
 ![kiosk-monitor TUI walkthrough](docs/media/kiosk-monitor-demo.gif)
 
-Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu includes **10 Quick-Start Presets** (Frigate NVR, Home Assistant, UniFi Protect, go2rtc, MediaMTX, Blue Iris UI3, Viseron / Scrypted, Grafana / NOC TV, Rotating Signage Playlist, and Remote-Managed Fleet), both display instances (including `URL_LIST` playlists), `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Remote config sync**, **Discover Streams**, timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
+Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu includes **10 Quick-Start Presets** (Frigate NVR, Home Assistant, UniFi Protect, go2rtc, MediaMTX, Blue Iris UI3, Viseron / Scrypted, Grafana / NOC TV, Rotating Signage Playlist, and Remote-Managed Fleet), both display instances (including `URL_LIST` playlists), `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Home Assistant / MQTT**, **Remote config sync**, **Discover Streams**, timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
 
 | Main menu | Service submenu |
 | --- | --- |
@@ -153,6 +169,7 @@ See [**docs/media/README.md**](docs/media/README.md) for how these screenshots a
 - **Waiting page on offline boot** — displays a clean local status page that polls the target in-browser and redirects automatically the instant the server comes online.
 
 ### Stability, Power & Telemetry
+- **Home Assistant MQTT Auto-Discovery & Remote Control** — pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` packages; off when `MQTT_HOST` is blank) registers a native HA device with per-display Status & Memory sensors, a motion-triggered **Display Power** switch (`wlopm` / DPMS), **Restart** & **Next Slide** buttons, and **doorbell / person-detection live camera popups** (`cmd/navigate` over loopback CDP with automatic return to your dashboard). See [**docs/home-assistant-guide.md**](docs/home-assistant-guide.md).
 - **OOM & memory-leak guard** — `INSTANCE_MAX_MEM_MB` monitors each instance's `/proc` process-tree RSS and cleanly restarts only the leaking browser before the kernel OOM-killer can hang SSH; `SERVICE_MEMORY_MAX` adds optional systemd `MemoryMax=` + `OOMPolicy=continue`.
 - **Scheduled daily recycle & display power** — `RESTART_SCHEDULE="04:00"` recycles displays cleanly (staggered on dual-HDMI); `DISPLAY_OFF_AT` / `DISPLAY_ON_AT` powers screens off overnight via `wlopm` (preserving Wayland layout) or `xset dpms` without false alarms.
 - **Hardware video decode preserved** — merges distro Chromium flags (`/etc/chromium.d/*`) with modern `AcceleratedVideo*` and `Vaapi*` features, disables kiosk background throttling/autoplay pauses, passes `--no-memcheck` on low-RAM boards, and hardens VLC live RTSP playback (`--rtsp-tcp`, `--clock-jitter=0`, `--clock-synchro=0`).
@@ -290,6 +307,25 @@ See [**docs/remote-config-signage.md**](docs/remote-config-signage.md) for paylo
 | `REMOTE_CONFIG_AUTH_FILE` | Optional `0600` file with HTTP header lines (e.g. `Authorization: Bearer ...`), passed to `curl` over stdin | *(blank)* |
 | `REMOTE_CONFIG_SHA256` | Optional pinned 64-char hex SHA-256 digest of the remote payload | *(blank)* |
 | `REMOTE_CONFIG_ALLOW_INSECURE_HTTP` | `true` permits plain `http://` remote config URLs (default enforces HTTPS-only and never inherits `IGNORE_TLS_ERRORS`) | `false` |
+
+### Home Assistant MQTT (`MQTT_*`, local-only)
+Pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` dependencies). All 13 `MQTT_*` keys are local-only and hard-denied in `REMOTE_CONFIG_URL` payloads. See [**docs/home-assistant-guide.md**](docs/home-assistant-guide.md) for auto-discovered entities, `cmd/navigate` payloads, and ready-to-paste HA automations.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `MQTT_HOST` | MQTT broker hostname or IP (blank disables the bridge completely — no background process or sockets) | *(blank)* |
+| `MQTT_PORT` | Broker TCP port (`1883` plain; auto-switches to `8883` when `MQTT_TLS=true` and port is unset/default) | `1883` |
+| `MQTT_TLS` | `true` connects to the broker over TLS | `false` |
+| `MQTT_TLS_INSECURE` | `true` skips TLS certificate verification for self-signed LAN brokers | `false` |
+| `MQTT_USER` | Optional broker username | *(blank)* |
+| `MQTT_PASSWORD` | Optional broker password (if set inline, keep config `0640 root:<GUI_USER>`, or use `MQTT_PASSWORD_FILE`) | *(blank)* |
+| `MQTT_PASSWORD_FILE` | Optional `0600` file containing a raw password or `MQTT_USER=`/`MQTT_PASSWORD=` lines | *(blank)* |
+| `MQTT_TOPIC_PREFIX` | Base MQTT topic prefix (`[A-Za-z0-9/_-]+`) | `kiosk-monitor` |
+| `MQTT_DISCOVERY_PREFIX` | Home Assistant MQTT Auto-Discovery prefix (set to `""` to disable auto-discovery while keeping raw topics) | `homeassistant` |
+| `MQTT_NODE_ID` | Device/topic identifier (`[A-Za-z0-9_-]+`; blank auto-derives sanitized `hostname -s`) | *(auto)* |
+| `MQTT_ALLOW_COMMANDS` | `false` runs in read-only telemetry mode (does not subscribe to `cmd/#` or expose switches/buttons) | `true` |
+| `MQTT_ALLOW_NAVIGATE` | `false` disables remote `cmd/navigate` while keeping display power, restart, and next-slide controls | `true` |
+| `MQTT_NAVIGATE_ALLOWED_HOSTS` | Optional comma-separated exact hostname/IP allowlist for `cmd/navigate` (e.g. `frigate.local,192.168.1.50`) | *(blank)* |
 
 ### Boot readiness
 | Variable | Description | Default |

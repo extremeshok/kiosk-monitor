@@ -33,7 +33,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.16.0"
+SCRIPT_VERSION="6.17.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -338,6 +338,21 @@ REMOTE_CONFIG_AUTH_FILE="${REMOTE_CONFIG_AUTH_FILE:-}"
 REMOTE_CONFIG_SHA256="${REMOTE_CONFIG_SHA256:-}"
 REMOTE_CONFIG_ALLOW_INSECURE_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
 
+# Home Assistant MQTT Auto-Discovery & remote control (local-only; disabled by default)
+MQTT_HOST="${MQTT_HOST:-}"
+MQTT_PORT="${MQTT_PORT:-1883}"
+MQTT_TLS="${MQTT_TLS:-false}"
+MQTT_TLS_INSECURE="${MQTT_TLS_INSECURE:-false}"
+MQTT_USER="${MQTT_USER:-}"
+MQTT_PASSWORD="${MQTT_PASSWORD:-}"
+MQTT_PASSWORD_FILE="${MQTT_PASSWORD_FILE:-}"
+MQTT_TOPIC_PREFIX="${MQTT_TOPIC_PREFIX:-kiosk-monitor}"
+MQTT_DISCOVERY_PREFIX="${MQTT_DISCOVERY_PREFIX-homeassistant}"
+MQTT_NODE_ID="${MQTT_NODE_ID:-}"
+MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}"
+MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}"
+MQTT_NAVIGATE_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
+
 # Tracks explicit "None"/"Default" opt-outs across repeated smart-default passes
 # so prepare_runtime_state stays idempotent without clobbering user opt-outs.
 _FRIGATE_DARK_EXPLICIT_NONE="no"
@@ -455,6 +470,19 @@ reset_config_defaults() {
   REMOTE_CONFIG_AUTH_FILE=""
   REMOTE_CONFIG_SHA256=""
   REMOTE_CONFIG_ALLOW_INSECURE_HTTP="false"
+  MQTT_HOST=""
+  MQTT_PORT="1883"
+  MQTT_TLS="false"
+  MQTT_TLS_INSECURE="false"
+  MQTT_USER=""
+  MQTT_PASSWORD=""
+  MQTT_PASSWORD_FILE=""
+  MQTT_TOPIC_PREFIX="kiosk-monitor"
+  MQTT_DISCOVERY_PREFIX="homeassistant"
+  MQTT_NODE_ID=""
+  MQTT_ALLOW_COMMANDS="true"
+  MQTT_ALLOW_NAVIGATE="true"
+  MQTT_NAVIGATE_ALLOWED_HOSTS=""
   LOCAL_BASE_MODE=""
   LOCAL_BASE_MODE2=""
 }
@@ -714,6 +742,89 @@ _load_frigate_credentials() {
   return 0
 }
 
+_load_mqtt_credentials() {
+  local pf="${MQTT_PASSWORD_FILE:-}"
+  [ -n "$pf" ] && [ -r "$pf" ] || return 0
+  local line trimmed key val kv_mode="no" first_raw=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in ""|\#*) continue ;; esac
+    if [[ "$trimmed" =~ ^MQTT_(USER|PASSWORD)[[:space:]]*= ]]; then
+      kv_mode="yes"
+      break
+    fi
+    [ -z "$first_raw" ] && first_raw="$line"
+  done < "$pf"
+  if [ "$kv_mode" = "yes" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      case "$line" in ""|\#*) continue ;; esac
+      case "$line" in *=*) ;; *) continue ;; esac
+      key="${line%%=*}"
+      val="${line#*=}"
+      key="${key%"${key##*[![:space:]]}"}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [[ "$val" == \'*\' && "${#val}" -ge 2 ]]; then
+        val="${val#\'}"
+        val="${val%\'}"
+      elif [[ "$val" == \"*\" && "${#val}" -ge 2 ]]; then
+        val="${val#\"}"
+        val="${val%\"}"
+      fi
+      case "$key" in
+        MQTT_USER)     [ -z "${MQTT_USER:-}" ]     && MQTT_USER="$val" ;;
+        MQTT_PASSWORD) [ -z "${MQTT_PASSWORD:-}" ] && MQTT_PASSWORD="$val" ;;
+      esac
+    done < "$pf"
+  elif [ -n "$first_raw" ] && [ -z "${MQTT_PASSWORD:-}" ]; then
+    MQTT_PASSWORD="$first_raw"
+  fi
+  return 0
+}
+
+_mqtt_effective_node_id() {
+  local raw="${1:-${MQTT_NODE_ID:-}}"
+  if [ -z "$raw" ]; then
+    raw=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "kiosk")
+  fi
+  raw=$(printf '%s' "$raw" | tr -cd 'A-Za-z0-9_-')
+  [ -n "$raw" ] || raw="kiosk"
+  printf '%s\n' "$raw"
+}
+
+_mqtt_host_allowed() {
+  local url=$1 allow="${2:-${MQTT_NAVIGATE_ALLOWED_HOSTS:-}}"
+  [ -n "$allow" ] || return 0
+  local after="${url#*://}"
+  local authority="${after%%[/?#]*}"
+  authority="${authority##*@}"
+  local host=""
+  if [[ "$authority" == \[* ]]; then
+    host="${authority#\[}"
+    host="${host%%\]*}"
+  else
+    host="${authority%%:*}"
+  fi
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  [ -n "$host" ] || return 1
+  local -a entries=()
+  local item
+  IFS=',' read -r -a entries <<< "$allow"
+  for item in "${entries[@]}"; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    item="${item#\[}"
+    item="${item%\]}"
+    item=$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')
+    [ -n "$item" ] || continue
+    [ "$host" = "$item" ] && return 0
+  done
+  return 1
+}
+
 _valid_hhmm() {
   [[ "${1:-}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]
 }
@@ -775,13 +886,18 @@ normalize_config_values() {
   local _var val _theme_lc
   for _var in MODE MODE2 VLC_LOOP VLC_NO_AUDIO PROFILE_TMPFS PROFILE_SYNC_BACK PROFILE_TMPFS_PURGE \
               FRIGATE_BIRDSEYE_AUTO_FILL FRIGATE_HIDE_CHROME IGNORE_TLS_ERRORS DEVTOOLS_AUTO_OPEN WAIT_FOR_URL \
-              HEALTH_ACCEPT_AUTH_REQUIRED REMOTE_CONFIG_ALLOW_INSECURE_HTTP; do
+              HEALTH_ACCEPT_AUTH_REQUIRED REMOTE_CONFIG_ALLOW_INSECURE_HTTP \
+              MQTT_TLS MQTT_TLS_INSECURE MQTT_ALLOW_COMMANDS MQTT_ALLOW_NAVIGATE; do
     val="${!_var:-}"
     val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
     printf -v "$_var" '%s' "$val"
   done
   case "${HEALTH_ACCEPT_AUTH_REQUIRED:-true}" in true|false) ;; *) HEALTH_ACCEPT_AUTH_REQUIRED="true" ;; esac
   case "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" in true|false) ;; *) REMOTE_CONFIG_ALLOW_INSECURE_HTTP="false" ;; esac
+  case "${MQTT_TLS:-false}" in true|false) ;; *) MQTT_TLS="false" ;; esac
+  case "${MQTT_TLS_INSECURE:-false}" in true|false) ;; *) MQTT_TLS_INSECURE="false" ;; esac
+  case "${MQTT_ALLOW_COMMANDS:-true}" in true|false) ;; *) MQTT_ALLOW_COMMANDS="true" ;; esac
+  case "${MQTT_ALLOW_NAVIGATE:-true}" in true|false) ;; *) MQTT_ALLOW_NAVIGATE="true" ;; esac
 
   for _var in CHROME_VIA_JSMPEG HEALTH_RTSP VLC_RTSP_HARDENING WAYLAND_CURSOR_ROUTING WAYLAND_PLACEMENT_VERIFY; do
     _normalize_tristate_var "$_var"
@@ -879,6 +995,58 @@ normalize_config_values() {
       echo "Warning: invalid REMOTE_CONFIG_SHA256 (expected 64 hex chars)" >&2
     fi
   fi
+
+  if [ -n "${MQTT_HOST:-}" ]; then
+    MQTT_HOST="${MQTT_HOST#"${MQTT_HOST%%[![:space:]]*}"}"
+    MQTT_HOST="${MQTT_HOST%"${MQTT_HOST##*[![:space:]]}"}"
+  fi
+  if [ "$MQTT_TLS" = "true" ] && { [ -z "${MQTT_PORT:-}" ] || [ "${MQTT_PORT}" = "1883" ]; }; then
+    MQTT_PORT="8883"
+  elif [ -z "${MQTT_PORT:-}" ]; then
+    MQTT_PORT="1883"
+  fi
+  if ! [[ "$MQTT_PORT" =~ ^[0-9]+$ ]] || [ "$MQTT_PORT" -lt 1 ] || [ "$MQTT_PORT" -gt 65535 ]; then
+    local _mqtt_def_port="1883"
+    [ "$MQTT_TLS" = "true" ] && _mqtt_def_port="8883"
+    echo "Warning: invalid MQTT_PORT='${MQTT_PORT}' (must be 1..65535; falling back to ${_mqtt_def_port})" >&2
+    MQTT_PORT="$_mqtt_def_port"
+  fi
+  local _mqtt_clean
+  if [ -z "${MQTT_TOPIC_PREFIX:-}" ]; then
+    MQTT_TOPIC_PREFIX="kiosk-monitor"
+  else
+    _mqtt_clean=$(printf '%s' "$MQTT_TOPIC_PREFIX" | tr -cd 'A-Za-z0-9/_-' | sed -E 's#/+#/#g; s#^/+##; s#/+$##')
+    if [ -z "$_mqtt_clean" ]; then
+      echo "Warning: invalid MQTT_TOPIC_PREFIX='${MQTT_TOPIC_PREFIX}' (falling back to kiosk-monitor)" >&2
+      MQTT_TOPIC_PREFIX="kiosk-monitor"
+    else
+      [ "$_mqtt_clean" != "$MQTT_TOPIC_PREFIX" ] && echo "Warning: sanitized MQTT_TOPIC_PREFIX to '${_mqtt_clean}'" >&2
+      MQTT_TOPIC_PREFIX="$_mqtt_clean"
+    fi
+  fi
+  if [ -n "${MQTT_DISCOVERY_PREFIX:-}" ]; then
+    _mqtt_clean=$(printf '%s' "$MQTT_DISCOVERY_PREFIX" | tr -cd 'A-Za-z0-9/_-' | sed -E 's#/+#/#g; s#^/+##; s#/+$##')
+    [ "$_mqtt_clean" != "$MQTT_DISCOVERY_PREFIX" ] && echo "Warning: sanitized MQTT_DISCOVERY_PREFIX to '${_mqtt_clean}'" >&2
+    MQTT_DISCOVERY_PREFIX="$_mqtt_clean"
+  fi
+  if [ -n "${MQTT_NODE_ID:-}" ]; then
+    _mqtt_clean=$(printf '%s' "$MQTT_NODE_ID" | tr -cd 'A-Za-z0-9_-')
+    [ "$_mqtt_clean" != "$MQTT_NODE_ID" ] && echo "Warning: sanitized MQTT_NODE_ID to '${_mqtt_clean}'" >&2
+    MQTT_NODE_ID="$_mqtt_clean"
+  fi
+  if [ -n "${MQTT_NAVIGATE_ALLOWED_HOSTS:-}" ]; then
+    local -a _mhosts=()
+    local _mh _mh_out=""
+    IFS=',' read -r -a _mhosts <<< "$MQTT_NAVIGATE_ALLOWED_HOSTS"
+    for _mh in "${_mhosts[@]}"; do
+      _mh="${_mh#"${_mh%%[![:space:]]*}"}"
+      _mh="${_mh%"${_mh##*[![:space:]]}"}"
+      _mh=$(printf '%s' "$_mh" | tr '[:upper:]' '[:lower:]')
+      [ -n "$_mh" ] || continue
+      _mh_out+="${_mh_out:+,}${_mh}"
+    done
+    MQTT_NAVIGATE_ALLOWED_HOSTS="$_mh_out"
+  fi
 }
 
 # main_init: applies legacy aliases, credentials file, Frigate smart defaults, and normalization.
@@ -887,6 +1055,7 @@ normalize_config_values() {
 main_init() {
   apply_legacy_config_aliases
   _load_frigate_credentials
+  declare -F _load_mqtt_credentials >/dev/null 2>&1 && _load_mqtt_credentials
   apply_frigate_smart_defaults
   # Ensure autofill has a concrete value once smart defaults have run.
   FRIGATE_BIRDSEYE_AUTO_FILL="${FRIGATE_BIRDSEYE_AUTO_FILL:-false}"
@@ -898,6 +1067,14 @@ INSTANCES_STOPPED=false
 RELOAD_REQUESTED=false
 DEFERRED_LAUNCH_DONE=false
 PROFILE_SYNC_PID=""
+MQTT_BRIDGE_PID=""
+MQTT_BRIDGE_PID_FILE=""
+MQTT_BRIDGE_CFG=""
+MQTT_CMD_FILE=""
+_MQTT_WAKE=0
+_SLEEP_PID=""
+_DISPLAY_MANUAL_STATE=""
+_DISPLAY_SCHED_PREV=""
 RESOLVED_LAUNCH_URL=""
 declare -A OUTPUT_GEOMETRY=()
 OUTPUTS_NAMES=()
@@ -960,6 +1137,8 @@ declare -A INSTANCE_PLAYLIST_IDX=()
 declare -A INSTANCE_PLAYLIST_LEN=()
 declare -A INSTANCE_NEXT_ROTATE=()
 declare -A INSTANCE_FRIGATE_MATCHES=()
+declare -A INSTANCE_NAV_RETURN_AT=()
+declare -A INSTANCE_NAV_RETURN_URL=()
 INSTANCES=()
 REMOTE_CONFIG_STATUS="disabled"
 REMOTE_CONFIG_SOURCE="local"
@@ -2657,8 +2836,9 @@ build_chrome_flags() {
       cdp_port=$((cdp_port + id - 1))
     fi
     _flags_dst+=( "--remote-debugging-port=$cdp_port" "--remote-allow-origins=*" )
-  elif declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; then
-    # Internal localhost-only CDP for playlist navigation. Omit
+  elif { declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; } \
+       || { [ -n "${MQTT_HOST:-}" ] && [ "${MQTT_ALLOW_COMMANDS:-true}" = "true" ] && [ "${MQTT_ALLOW_NAVIGATE:-true}" = "true" ]; }; then
+    # Internal localhost-only CDP for playlist / MQTT navigation. Omit
     # --remote-allow-origins=* so browser JS cannot hijack CDP; our Python
     # stdlib client sends no Origin header and connects locally via
     # $profile_root/DevToolsActivePort.
@@ -3813,6 +3993,22 @@ _set_display_power() {
   return 0
 }
 
+_display_schedule_boundary_check() {
+  local cur_t="${1:-$(date '+%H:%M')}"
+  [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ] || return 0
+  local sched_now="on"
+  if _is_in_display_off_window "$DISPLAY_OFF_AT" "$DISPLAY_ON_AT" "$cur_t"; then
+    sched_now="off"
+  fi
+  if [ -n "${_DISPLAY_SCHED_PREV:-}" ] && [ "$sched_now" != "$_DISPLAY_SCHED_PREV" ]; then
+    if [ -n "${_DISPLAY_MANUAL_STATE:-}" ]; then
+      log "Display schedule boundary crossed (${_DISPLAY_SCHED_PREV} -> ${sched_now}) — clearing manual override"
+      _DISPLAY_MANUAL_STATE=""
+    fi
+  fi
+  _DISPLAY_SCHED_PREV="$sched_now"
+}
+
 _should_scheduled_recycle() {
   local id=$1 proc_age=${2:-0}
   local sched="${RESTART_SCHEDULE:-}"
@@ -3855,6 +4051,33 @@ write_runtime_state() {
     printf 'STATE_REMOTE_SOURCE=%s\n' "${REMOTE_CONFIG_SOURCE:-local}"
     printf 'STATE_REMOTE_LAST_SYNC=%s\n' "${REMOTE_CONFIG_LAST_SYNC:-0}"
     printf 'STATE_REMOTE_URL=%s\n' "$remote_u"
+    local disp_power="ON" any_on="no"
+    if declare -p INSTANCE_DISPLAY_OFF >/dev/null 2>&1; then
+      for id in "${INSTANCES[@]}"; do
+        if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" != "yes" ]; then
+          any_on="yes"
+          break
+        fi
+      done
+      [ "${#INSTANCES[@]}" -gt 0 ] && [ "$any_on" = "no" ] && disp_power="OFF"
+    fi
+    local mqtt_en="false" mqtt_run="false" mqtt_nid=""
+    if [ -n "${MQTT_HOST:-}" ]; then
+      mqtt_en="true"
+      if declare -F _mqtt_effective_node_id >/dev/null 2>&1; then
+        mqtt_nid=$(_mqtt_effective_node_id)
+      else
+        mqtt_nid="${MQTT_NODE_ID:-}"
+      fi
+      if [ -n "${MQTT_BRIDGE_PID:-}" ] && kill -0 "$MQTT_BRIDGE_PID" 2>/dev/null; then
+        mqtt_run="true"
+      fi
+    fi
+    printf 'STATE_DISPLAY_POWER=%s\n' "$disp_power"
+    printf 'STATE_MQTT_ENABLED=%s\n' "$mqtt_en"
+    printf 'STATE_MQTT_BRIDGE_RUNNING=%s\n' "$mqtt_run"
+    printf 'STATE_MQTT_BRIDGE_PID=%s\n' "${MQTT_BRIDGE_PID:-0}"
+    printf 'STATE_MQTT_NODE_ID=%s\n' "$mqtt_nid"
     for id in "${INSTANCES[@]}"; do
       case "${INSTANCE_WINDOW_ABSENT[$id]:-}" in
         yes) window="absent" ;;
@@ -4215,6 +4438,27 @@ record_restart_instance() {
   launch_instance "$id" || log_instance "$id" "relaunch failed; will retry"
 }
 
+restart_instance() {
+  local id=$1
+  [ -n "${INSTANCE_MODE[$id]:-}" ] || return 1
+  log_instance "$id" "restarting instance"
+  stop_instance "$id"
+  if declare -p INSTANCE_NAV_RETURN_URL >/dev/null 2>&1 && [ -n "${INSTANCE_NAV_RETURN_URL[$id]:-}" ]; then
+    INSTANCE_ACTIVE_URL[$id]="${INSTANCE_NAV_RETURN_URL[$id]}"
+    INSTANCE_NAV_RETURN_URL[$id]=""
+    INSTANCE_NAV_RETURN_AT[$id]=0
+  fi
+  INSTANCE_LAST_HASH[$id]=""
+  INSTANCE_STALL_COUNT[$id]=0
+  INSTANCE_FAIL_COUNT[$id]=0
+  INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+  INSTANCE_HEALTHY_SINCE[$id]=0
+  INSTANCE_BACKOFF_UNTIL[$id]=0
+  refresh_outputs || true
+  launch_instance "$id" || log_instance "$id" "relaunch failed; will retry"
+  INSTANCE_LAST_HASH[$id]=$(capture_output_hash "$id" || true)
+}
+
 # ======================================================================
 # Instance configuration
 # ======================================================================
@@ -4256,6 +4500,8 @@ setup_instances() {
     fi
     INSTANCE_PLAYLIST_IDX[$id]=0
     INSTANCE_NEXT_ROTATE[$id]=0
+    INSTANCE_NAV_RETURN_AT[$id]=0
+    INSTANCE_NAV_RETURN_URL[$id]=""
     INSTANCE_FRIGATE_MATCHES[$id]=""
     INSTANCE_PID[$id]=""
     INSTANCE_LAST_HASH[$id]=""
@@ -4377,6 +4623,12 @@ validate_runtime_config() {
     fi
     if [ -n "${OUTPUT:-}" ] && [ -n "${OUTPUT2:-}" ] && [ "$OUTPUT" = "$OUTPUT2" ]; then
       echo "Config warning: OUTPUT and OUTPUT2 are both '$OUTPUT'; the two instances will overlap on the same display." >&2
+    fi
+  fi
+  if [ -n "${MQTT_HOST:-}" ]; then
+    if [[ "$MQTT_HOST" == -* ]] || [[ "$MQTT_HOST" =~ [[:cntrl:][:space:]] ]]; then
+      echo "Config error: MQTT_HOST='$MQTT_HOST' cannot start with '-' or contain whitespace/control characters." >&2
+      errors=$((errors+1))
     fi
   fi
   if [ "$errors" -gt 0 ]; then
@@ -5066,6 +5318,19 @@ EOF
     emit_config_line REMOTE_CONFIG_AUTH_FILE "${REMOTE_CONFIG_AUTH_FILE:-}"
     emit_config_line REMOTE_CONFIG_SHA256 "${REMOTE_CONFIG_SHA256:-}"
     emit_config_line REMOTE_CONFIG_ALLOW_INSECURE_HTTP "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
+    emit_config_line MQTT_HOST "${MQTT_HOST:-}"
+    emit_config_line MQTT_PORT "${MQTT_PORT:-1883}"
+    emit_config_line MQTT_TLS "${MQTT_TLS:-false}"
+    emit_config_line MQTT_TLS_INSECURE "${MQTT_TLS_INSECURE:-false}"
+    emit_config_line MQTT_USER "${MQTT_USER:-}"
+    emit_config_line MQTT_PASSWORD "${MQTT_PASSWORD:-}"
+    emit_config_line MQTT_PASSWORD_FILE "${MQTT_PASSWORD_FILE:-}"
+    emit_config_line MQTT_TOPIC_PREFIX "${MQTT_TOPIC_PREFIX:-kiosk-monitor}"
+    emit_config_line MQTT_DISCOVERY_PREFIX "${MQTT_DISCOVERY_PREFIX-homeassistant}"
+    emit_config_line MQTT_NODE_ID "${MQTT_NODE_ID:-}"
+    emit_config_line MQTT_ALLOW_COMMANDS "${MQTT_ALLOW_COMMANDS:-true}"
+    emit_config_line MQTT_ALLOW_NAVIGATE "${MQTT_ALLOW_NAVIGATE:-true}"
+    emit_config_line MQTT_NAVIGATE_ALLOWED_HOSTS "${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
     emit_config_line LOCK_FILE "${LOCK_FILE:-/var/lock/kiosk-monitor.lock}"
     emit_config_line STATE_FILE "${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
     emit_config_line INSTALL_DIR "${INSTALL_DIR:-/usr/local/bin}"
@@ -5074,7 +5339,7 @@ EOF
     emit_config_line LOG_MAX_BYTES "${LOG_MAX_BYTES:-2097152}"
     emit_config_line LOG_ROTATE_KEEP "${LOG_ROTATE_KEEP:-1}"
   } > "$tmp"
-  if [ -n "${FRIGATE_PASSWORD:-}" ]; then
+  if [ -n "${FRIGATE_PASSWORD:-}" ] || [ -n "${MQTT_PASSWORD:-}" ]; then
     install -m 0640 "$tmp" "$target"
     if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && id -gn "$GUI_USER" >/dev/null 2>&1; then
       chgrp "$(id -gn "$GUI_USER")" "$target" 2>/dev/null || true
@@ -5691,6 +5956,10 @@ TUI_VLC_LOOP=""; TUI_VLC_NO_AUDIO=""; TUI_VLC_NETWORK_CACHING=""
 TUI_REMOTE_CONFIG_URL=""; TUI_REMOTE_CONFIG_INTERVAL=""
 TUI_REMOTE_CONFIG_AUTH_FILE=""; TUI_REMOTE_CONFIG_SHA256=""
 TUI_REMOTE_CONFIG_ALLOW_HTTP=""
+TUI_MQTT_HOST=""; TUI_MQTT_PORT=""; TUI_MQTT_TLS=""; TUI_MQTT_TLS_INSECURE=""
+TUI_MQTT_USER=""; TUI_MQTT_PASSWORD=""; TUI_MQTT_PASSWORD_FILE=""
+TUI_MQTT_TOPIC_PREFIX=""; TUI_MQTT_DISCOVERY_PREFIX=""; TUI_MQTT_NODE_ID=""
+TUI_MQTT_ALLOW_COMMANDS=""; TUI_MQTT_ALLOW_NAVIGATE=""; TUI_MQTT_ALLOWED_HOSTS=""
 TUI_DIRTY="no"
 declare -a TUI_OUTPUT_TAGS=()
 
@@ -5748,6 +6017,19 @@ _tui_load_config() {
   TUI_REMOTE_CONFIG_AUTH_FILE="${REMOTE_CONFIG_AUTH_FILE:-}"
   TUI_REMOTE_CONFIG_SHA256="${REMOTE_CONFIG_SHA256:-}"
   TUI_REMOTE_CONFIG_ALLOW_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
+  TUI_MQTT_HOST="${MQTT_HOST:-}"
+  TUI_MQTT_PORT="${MQTT_PORT:-1883}"
+  TUI_MQTT_TLS="${MQTT_TLS:-false}"
+  TUI_MQTT_TLS_INSECURE="${MQTT_TLS_INSECURE:-false}"
+  TUI_MQTT_USER="${MQTT_USER:-}"
+  TUI_MQTT_PASSWORD="${MQTT_PASSWORD:-}"
+  TUI_MQTT_PASSWORD_FILE="${MQTT_PASSWORD_FILE:-}"
+  TUI_MQTT_TOPIC_PREFIX="${MQTT_TOPIC_PREFIX:-kiosk-monitor}"
+  TUI_MQTT_DISCOVERY_PREFIX="${MQTT_DISCOVERY_PREFIX-homeassistant}"
+  TUI_MQTT_NODE_ID="${MQTT_NODE_ID:-}"
+  TUI_MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}"
+  TUI_MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}"
+  TUI_MQTT_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
   TUI_DIRTY="no"
 }
 
@@ -6140,6 +6422,19 @@ _tui_write_all() {
   set_or_append_conf_value REMOTE_CONFIG_AUTH_FILE     "$TUI_REMOTE_CONFIG_AUTH_FILE" "$cf"
   set_or_append_conf_value REMOTE_CONFIG_SHA256        "$TUI_REMOTE_CONFIG_SHA256" "$cf"
   set_or_append_conf_value REMOTE_CONFIG_ALLOW_INSECURE_HTTP "$TUI_REMOTE_CONFIG_ALLOW_HTTP" "$cf"
+  set_or_append_conf_value MQTT_HOST                   "$TUI_MQTT_HOST"            "$cf"
+  set_or_append_conf_value MQTT_PORT                   "$TUI_MQTT_PORT"            "$cf"
+  set_or_append_conf_value MQTT_TLS                    "$TUI_MQTT_TLS"             "$cf"
+  set_or_append_conf_value MQTT_TLS_INSECURE           "$TUI_MQTT_TLS_INSECURE"    "$cf"
+  set_or_append_conf_value MQTT_USER                   "$TUI_MQTT_USER"            "$cf"
+  set_or_append_conf_value MQTT_PASSWORD               "$TUI_MQTT_PASSWORD"        "$cf"
+  set_or_append_conf_value MQTT_PASSWORD_FILE          "$TUI_MQTT_PASSWORD_FILE"   "$cf"
+  set_or_append_conf_value MQTT_TOPIC_PREFIX           "$TUI_MQTT_TOPIC_PREFIX"    "$cf"
+  set_or_append_conf_value MQTT_DISCOVERY_PREFIX       "$TUI_MQTT_DISCOVERY_PREFIX" "$cf"
+  set_or_append_conf_value MQTT_NODE_ID                "$TUI_MQTT_NODE_ID"         "$cf"
+  set_or_append_conf_value MQTT_ALLOW_COMMANDS         "$TUI_MQTT_ALLOW_COMMANDS"  "$cf"
+  set_or_append_conf_value MQTT_ALLOW_NAVIGATE         "$TUI_MQTT_ALLOW_NAVIGATE"  "$cf"
+  set_or_append_conf_value MQTT_NAVIGATE_ALLOWED_HOSTS "$TUI_MQTT_ALLOWED_HOSTS"   "$cf"
   set_or_append_conf_value MIN_UPTIME_BEFORE_START     "$TUI_MIN_UPTIME"           "$cf"
   set_or_append_conf_value GUI_SESSION_WAIT_TIMEOUT    "$TUI_SESSION_WAIT"         "$cf"
   set_or_append_conf_value WAYLAND_READY_TIMEOUT       "$TUI_WAYLAND_WAIT"         "$cf"
@@ -6150,7 +6445,7 @@ _tui_write_all() {
   set_or_append_conf_value VLC_LOOP                    "$TUI_VLC_LOOP"             "$cf"
   set_or_append_conf_value VLC_NO_AUDIO                "$TUI_VLC_NO_AUDIO"         "$cf"
   set_or_append_conf_value VLC_NETWORK_CACHING         "$TUI_VLC_NETWORK_CACHING"  "$cf"
-  if [ -n "$TUI_FRIGATE_PASSWORD" ]; then
+  if [ -n "$TUI_FRIGATE_PASSWORD" ] || [ -n "$TUI_MQTT_PASSWORD" ]; then
     chmod 0640 "$cf" 2>/dev/null || true
     local grp_user="${TUI_GUI_USER:-${GUI_USER:-}}"
     if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "$grp_user" ] && id -gn "$grp_user" >/dev/null 2>&1; then
@@ -6554,6 +6849,60 @@ _tui_edit_remote_config() {
   done
 }
 
+_tui_edit_mqtt() {
+  while true; do
+    local choice v auth_disp node_disp
+    if [ -n "$TUI_MQTT_PASSWORD_FILE" ]; then
+      auth_disp="file: $TUI_MQTT_PASSWORD_FILE${TUI_MQTT_USER:+ (user=$TUI_MQTT_USER)}"
+    elif [ -n "$TUI_MQTT_USER" ] || [ -n "$TUI_MQTT_PASSWORD" ]; then
+      auth_disp="user=$(_tui_preview_value "$TUI_MQTT_USER" unset) (password $([ -n "$TUI_MQTT_PASSWORD" ] && echo set || echo unset))"
+    else
+      auth_disp="(anonymous)"
+    fi
+    node_disp=$(_tui_preview_value "$TUI_MQTT_NODE_ID" "auto ($(_mqtt_effective_node_id ""))")
+    choice=$(_wt_menu "Home Assistant / MQTT" \
+      "Zero-dependency MQTT 3.1.1 bridge with Home Assistant Auto-Discovery and remote control." 23 80 12 \
+      "host"      "Broker host (blank=off): $(_tui_preview_value "$TUI_MQTT_HOST" disabled)" \
+      "port"      "Broker port: ${TUI_MQTT_PORT:-1883}" \
+      "tls"       "Use TLS: ${TUI_MQTT_TLS:-false}" \
+      "insecure"  "Allow self-signed TLS cert: ${TUI_MQTT_TLS_INSECURE:-false}" \
+      "auth"      "Credentials: $auth_disp" \
+      "node"      "Node ID: $node_disp" \
+      "prefix"    "Topic prefix: $(_tui_preview_value "$TUI_MQTT_TOPIC_PREFIX" kiosk-monitor)" \
+      "discovery" "HA discovery prefix (blank=off): $(_tui_preview_value "$TUI_MQTT_DISCOVERY_PREFIX" disabled)" \
+      "commands"  "Allow remote commands: ${TUI_MQTT_ALLOW_COMMANDS:-true}" \
+      "navigate"  "Allow remote URL navigate: ${TUI_MQTT_ALLOW_NAVIGATE:-true}" \
+      "hosts"     "Allowed navigate hosts: $(_tui_preview_value "$TUI_MQTT_ALLOWED_HOSTS" any)" \
+      "back"      "Return to the main menu") || return 0
+    case "$choice" in
+      host)      v=$(_wt_input "MQTT broker host" "Hostname or IP of MQTT broker (blank disables MQTT bridge):" "$TUI_MQTT_HOST") || continue; TUI_MQTT_HOST="$v"; TUI_DIRTY="yes" ;;
+      port)      v=$(_wt_input "MQTT broker port" "TCP port (1883 plain, 8883 TLS):" "${TUI_MQTT_PORT:-1883}") || continue; TUI_MQTT_PORT="$v"; TUI_DIRTY="yes" ;;
+      tls)
+        TUI_MQTT_TLS=$(_tui_bool_toggle "${TUI_MQTT_TLS:-false}")
+        if [ "$TUI_MQTT_TLS" = "true" ] && { [ -z "$TUI_MQTT_PORT" ] || [ "$TUI_MQTT_PORT" = "1883" ]; }; then
+          TUI_MQTT_PORT="8883"
+        elif [ "$TUI_MQTT_TLS" = "false" ] && [ "$TUI_MQTT_PORT" = "8883" ]; then
+          TUI_MQTT_PORT="1883"
+        fi
+        TUI_DIRTY="yes" ;;
+      insecure)  TUI_MQTT_TLS_INSECURE=$(_tui_bool_toggle "${TUI_MQTT_TLS_INSECURE:-false}"); TUI_DIRTY="yes" ;;
+      auth)
+        local u p pf
+        u=$(_wt_input "MQTT username" "MQTT broker username (blank = anonymous):" "$TUI_MQTT_USER") || continue
+        p=$(_wt_password "MQTT password" "MQTT password (leave blank to clear or use MQTT_PASSWORD_FILE):" "$TUI_MQTT_PASSWORD") || continue
+        pf=$(_wt_input "MQTT password file (optional)" "Path to 0600 file containing password or MQTT_USER=/MQTT_PASSWORD=:" "$TUI_MQTT_PASSWORD_FILE") || continue
+        TUI_MQTT_USER="$u"; TUI_MQTT_PASSWORD="$p"; TUI_MQTT_PASSWORD_FILE="$pf"; TUI_DIRTY="yes" ;;
+      node)      v=$(_wt_input "MQTT node ID" "Device identifier [A-Za-z0-9_-] (blank = sanitized hostname):" "$TUI_MQTT_NODE_ID") || continue; TUI_MQTT_NODE_ID="$v"; TUI_DIRTY="yes" ;;
+      prefix)    v=$(_wt_input "MQTT topic prefix" "Base topic prefix (default: kiosk-monitor):" "${TUI_MQTT_TOPIC_PREFIX:-kiosk-monitor}") || continue; TUI_MQTT_TOPIC_PREFIX="$v"; TUI_DIRTY="yes" ;;
+      discovery) v=$(_wt_input "HA discovery prefix" "Home Assistant MQTT discovery prefix (default: homeassistant; blank disables discovery):" "$TUI_MQTT_DISCOVERY_PREFIX") || continue; TUI_MQTT_DISCOVERY_PREFIX="$v"; TUI_DIRTY="yes" ;;
+      commands)  TUI_MQTT_ALLOW_COMMANDS=$(_tui_bool_toggle "${TUI_MQTT_ALLOW_COMMANDS:-true}"); TUI_DIRTY="yes" ;;
+      navigate)  TUI_MQTT_ALLOW_NAVIGATE=$(_tui_bool_toggle "${TUI_MQTT_ALLOW_NAVIGATE:-true}"); TUI_DIRTY="yes" ;;
+      hosts)     v=$(_wt_input "Allowed navigate hosts" "Comma-separated host allowlist for cmd/navigate (e.g. frigate.local,192.168.1.50; blank = any https?:// host):" "$TUI_MQTT_ALLOWED_HOSTS") || continue; TUI_MQTT_ALLOWED_HOSTS="$v"; TUI_DIRTY="yes" ;;
+      back)      return 0 ;;
+    esac
+  done
+}
+
 _tui_presets_menu() {
   local choice
   choice=$(_wt_menu "Quick-Start Presets" \
@@ -6594,11 +6943,20 @@ _tui_presets_menu() {
       ;;
     ha)
       url_in=$(_wt_input "Home Assistant preset" "Home Assistant dashboard URL:" "http://homeassistant.local:8123/lovelace/0?kiosk") || return 0
+      local mqtt_in=""
+      mqtt_in=$(_wt_input "Home Assistant MQTT (optional)" "MQTT broker host for HA Auto-Discovery & remote display/camera control (blank to skip):" "${TUI_MQTT_HOST:-homeassistant.local}") || mqtt_in=""
       TUI_MODE="chrome"; TUI_URL="$url_in"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
       TUI_STALL_RETRIES="0"; TUI_HEALTH_ACCEPT_AUTH="true"
       TUI_MAX_MEM_MB="1024"; TUI_RESTART_SCHEDULE="04:00"
+      local ha_mqtt_note=""
+      if [ -n "$mqtt_in" ]; then
+        TUI_MQTT_HOST="$mqtt_in"
+        TUI_MQTT_ALLOW_COMMANDS="true"
+        TUI_MQTT_ALLOW_NAVIGATE="true"
+        ha_mqtt_note="\n  MQTT_HOST=$TUI_MQTT_HOST (configure credentials in Home Assistant / MQTT menu)"
+      fi
       TUI_DIRTY="yes"
-      whiptail --title "Preset applied" --msgbox "Home Assistant preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  STALL_RETRIES=0, INSTANCE_MAX_MEM_MB=1024, RESTART_SCHEDULE=04:00" 12 76 || true
+      whiptail --title "Preset applied" --msgbox "Home Assistant preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  STALL_RETRIES=0, INSTANCE_MAX_MEM_MB=1024, RESTART_SCHEDULE=04:00${ha_mqtt_note}" 13 78 || true
       ;;
     unifi)
       sub=$(_wt_menu "UniFi Protect preset" "Choose display mode:" 12 72 2 \
@@ -6753,7 +7111,7 @@ _tui_presets_menu() {
 }
 
 _tui_main_menu() {
-  local inst1_label inst2_label frig_label adv_label svc_label rem_label
+  local inst1_label inst2_label frig_label adv_label svc_label rem_label mqtt_label
   while true; do
     inst1_label="$TUI_MODE @ $(_tui_preview_value "$TUI_OUTPUT" auto) → $(_tui_preview_value "$(_redact_url_credentials "$TUI_URL")" not-set)"
     if [ -n "$TUI_URL_LIST" ] && [ "${TUI_URL_ROTATE_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
@@ -6767,17 +7125,23 @@ _tui_main_menu() {
     frig_label="dark=$(_tui_preview_value "$TUI_FRIGATE_DARK" auto), theme=$(_tui_preview_value "$TUI_FRIGATE_THEME" auto), autofill=$TUI_FRIGATE_AUTOFILL, jsmpeg=$TUI_CHROME_VIA_JSMPEG"
     adv_label="interval=${TUI_HEALTH_INTERVAL}s, stall=${TUI_STALL_RETRIES}/${TUI_VLC_STALL_RETRIES}"
     rem_label=$(_tui_preview_value "$(_redact_url_credentials "$TUI_REMOTE_CONFIG_URL")" disabled)
+    if [ -n "$TUI_MQTT_HOST" ]; then
+      mqtt_label="${TUI_MQTT_HOST}:${TUI_MQTT_PORT:-1883}$([ "${TUI_MQTT_TLS:-false}" = "true" ] && echo " TLS")"
+    else
+      mqtt_label="disabled"
+    fi
     svc_label=$(_tui_service_state_label)
 
     local dirty_marker=""
     [ "$TUI_DIRTY" = "yes" ] && dirty_marker=" *"
     local choice
     choice=$(_wt_menu "kiosk-monitor ${SCRIPT_VERSION}${dirty_marker}" \
-      "Main menu — pick an area to edit, or save and apply." 25 80 16 \
+      "Main menu — pick an area to edit, or save and apply." 25 80 17 \
       "presets"    "Quick-Start Presets (NVR / Dashboard / Signage / Fleet)" \
       "instance1"  "Instance 1:  $inst1_label" \
       "instance2"  "Instance 2:  $inst2_label" \
       "frigate"    "Frigate helper:  $frig_label" \
+      "mqtt"       "Home Assistant / MQTT:  $mqtt_label" \
       "timing"     "Timing & restart thresholds:  $adv_label" \
       "profile"    "Profile / logging / VLC options" \
       "remote"     "Remote config sync:  $rem_label" \
@@ -6794,6 +7158,7 @@ _tui_main_menu() {
       instance1) _tui_edit_instance 1 TUI_MODE TUI_URL TUI_OUTPUT TUI_RES TUI_ROT TUI_URL_LIST TUI_URL_ROTATE_INTERVAL ;;
       instance2) _tui_edit_instance2 ;;
       frigate)   _tui_edit_frigate ;;
+      mqtt)      _tui_edit_mqtt ;;
       timing)    _tui_edit_timing ;;
       profile)   _tui_edit_profile_logs ;;
       remote)    _tui_edit_remote_config ;;
@@ -6882,12 +7247,13 @@ status_self() {
       fi
     fi
     local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
-    local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url
+    local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url eff_mqtt_node
     safe_u1=$(_redact_url_credentials "${URL:-}")
     safe_u2=$(_redact_url_credentials "${URL2:-}")
     safe_ul1=$(_redact_url_list "${URL_LIST:-}")
     safe_ul2=$(_redact_url_list "${URL_LIST_2:-}")
     safe_rc_url=$(_redact_url_credentials "${REMOTE_CONFIG_URL:-}")
+    eff_mqtt_node=$(_mqtt_effective_node_id)
     KM_VERSION="$SCRIPT_VERSION" \
     KM_CONFIG="$CONFIG_FILE" \
     KM_GUI_USER="${GUI_USER:-}" \
@@ -6921,6 +7287,18 @@ status_self() {
     KM_REMOTE_URL="$safe_rc_url" \
     KM_REMOTE_INTERVAL="${REMOTE_CONFIG_INTERVAL:-300}" \
     KM_REMOTE_INSECURE_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" \
+    KM_MQTT_HOST="${MQTT_HOST:-}" \
+    KM_MQTT_PORT="${MQTT_PORT:-1883}" \
+    KM_MQTT_TLS="${MQTT_TLS:-false}" \
+    KM_MQTT_TLS_INSECURE="${MQTT_TLS_INSECURE:-false}" \
+    KM_MQTT_USER="${MQTT_USER:-}" \
+    KM_MQTT_PASS_SET="$( [ -n "${MQTT_PASSWORD:-}" ] && echo true || echo false )" \
+    KM_MQTT_TOPIC_PREFIX="${MQTT_TOPIC_PREFIX:-kiosk-monitor}" \
+    KM_MQTT_DISCOVERY_PREFIX="${MQTT_DISCOVERY_PREFIX-homeassistant}" \
+    KM_MQTT_NODE_ID="$eff_mqtt_node" \
+    KM_MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}" \
+    KM_MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}" \
+    KM_MQTT_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}" \
     python3 - <<'PY'
 import json, os, time
 
@@ -6994,6 +7372,9 @@ for idx, mode, url, url_list, rot_iv, out, res, rot in specs:
 
 rc_url = e.get("KM_REMOTE_URL", "") or state.get("STATE_REMOTE_URL", "")
 rc_last_sync = _int_or_zero(state.get("STATE_REMOTE_LAST_SYNC", "0"))
+mqtt_host = e.get("KM_MQTT_HOST", "")
+mqtt_allowed = [h.strip() for h in e.get("KM_MQTT_ALLOWED_HOSTS", "").split(",") if h.strip()]
+mqtt_bridge_running = (not stale) and (state.get("STATE_MQTT_BRIDGE_RUNNING") == "true")
 out_obj = {
     "version": e.get("KM_VERSION", ""),
     "config_file": e.get("KM_CONFIG", ""),
@@ -7033,6 +7414,22 @@ out_obj = {
         "status": state.get("STATE_REMOTE_STATUS", "configured" if rc_url else "disabled"),
         "source": state.get("STATE_REMOTE_SOURCE", "local"),
         "last_sync": rc_last_sync or None,
+    },
+    "mqtt": {
+        "enabled": bool(mqtt_host),
+        "host": mqtt_host or None,
+        "port": _int_or_zero(e.get("KM_MQTT_PORT", "1883")) or 1883,
+        "tls": e.get("KM_MQTT_TLS") == "true",
+        "tls_insecure": e.get("KM_MQTT_TLS_INSECURE") == "true",
+        "user": e.get("KM_MQTT_USER", "") or None,
+        "password": "***" if e.get("KM_MQTT_PASS_SET") == "true" else None,
+        "topic_prefix": e.get("KM_MQTT_TOPIC_PREFIX", "kiosk-monitor"),
+        "discovery_prefix": e.get("KM_MQTT_DISCOVERY_PREFIX", "") or None,
+        "node_id": e.get("KM_MQTT_NODE_ID", "") or None,
+        "allow_commands": e.get("KM_MQTT_ALLOW_COMMANDS", "true") == "true",
+        "allow_navigate": e.get("KM_MQTT_ALLOW_NAVIGATE", "true") == "true",
+        "navigate_allowed_hosts": mqtt_allowed or None,
+        "bridge_running": mqtt_bridge_running,
     },
     "runtime_snapshot": {
         "path": sf,
@@ -7083,6 +7480,26 @@ PY
     printf '  url         : %s\n' "$safe_rc_url"
     printf '  interval    : %ss (0 = boot/SIGHUP only)\n' "${REMOTE_CONFIG_INTERVAL:-300}"
     printf '  http policy : %s\n' "$([ "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" = "true" ] && echo "http+https allowed" || echo "https-only")"
+  fi
+  if [ -n "${MQTT_HOST:-}" ]; then
+    local eff_mqtt_node mqtt_proto="plain"
+    eff_mqtt_node=$(_mqtt_effective_node_id)
+    if [ "${MQTT_TLS:-false}" = "true" ]; then
+      mqtt_proto="TLS"
+      [ "${MQTT_TLS_INSECURE:-false}" = "true" ] && mqtt_proto="TLS (insecure)"
+    fi
+    printf '\nHome Assistant / MQTT:\n'
+    printf '  broker      : %s:%s (%s)\n' "$MQTT_HOST" "${MQTT_PORT:-1883}" "$mqtt_proto"
+    printf '  node id     : %s\n' "$eff_mqtt_node"
+    printf '  topics      : %s/%s/# (HA discovery: %s)\n' "${MQTT_TOPIC_PREFIX:-kiosk-monitor}" "$eff_mqtt_node" "${MQTT_DISCOVERY_PREFIX:-(disabled)}"
+    if [ -n "${MQTT_USER:-}" ] || [ -n "${MQTT_PASSWORD:-}" ]; then
+      printf '  auth        : user=%s password=%s\n' "${MQTT_USER:-(unset)}" "$([ -n "${MQTT_PASSWORD:-}" ] && echo '***' || echo '(unset)')"
+    else
+      printf '  auth        : (anonymous)\n'
+    fi
+    printf '  commands    : %s (navigate: %s%s)\n' \
+      "${MQTT_ALLOW_COMMANDS:-true}" "${MQTT_ALLOW_NAVIGATE:-true}" \
+      "${MQTT_NAVIGATE_ALLOWED_HOSTS:+; allowed hosts: $MQTT_NAVIGATE_ALLOWED_HOSTS}"
   fi
   if [ "$MODE" = "chrome" ] || { [ -n "${MODE2:-}" ] && [ "${MODE2:-}" = "chrome" ]; }; then
     printf '\nFrigate helper:\n'
@@ -7163,6 +7580,13 @@ status_runtime_health() {
   rc_ts=$(_state_get "STATE_REMOTE_LAST_SYNC" "$sf")
   if [ -n "$rc_st" ] && [ "$rc_st" != "disabled" ]; then
     printf '  remote config: status=%s, source=%s, last_sync=%s\n' "$rc_st" "${rc_src:-local}" "${rc_ts:-0}"
+  fi
+  local mq_en mq_run mq_nid
+  mq_en=$(_state_get "STATE_MQTT_ENABLED" "$sf")
+  mq_run=$(_state_get "STATE_MQTT_BRIDGE_RUNNING" "$sf")
+  mq_nid=$(_state_get "STATE_MQTT_NODE_ID" "$sf")
+  if [ "$mq_en" = "true" ]; then
+    printf '  mqtt bridge  : %s (node %s)\n' "$([ "$mq_run" = "true" ] && echo "running" || echo "stopped")" "${mq_nid:-?}"
   fi
   for id in $st_ids; do
     mode=$(_state_get "STATE_${id}_MODE" "$sf")
@@ -8123,11 +8547,12 @@ _doctor_check_session_commands() {
           doctor_warn "missing command: wlrctl (Wayland dual-output cursor routing disabled; install wlrctl or set WAYLAND_CURSOR_ROUTING=false)"
         fi
       fi
-      if [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ]; then
+      if { [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ]; } \
+         || { [ -n "${MQTT_HOST:-}" ] && [ "${MQTT_ALLOW_COMMANDS:-true}" = "true" ]; }; then
         if command -v wlopm >/dev/null 2>&1; then
-          doctor_ok "found command: wlopm (scheduled display blanking)"
+          doctor_ok "found command: wlopm (display power control)"
         else
-          doctor_warn "missing command: wlopm (needed for DISPLAY_OFF_AT/DISPLAY_ON_AT on Wayland)"
+          doctor_warn "missing command: wlopm (needed for DISPLAY_OFF_AT/DISPLAY_ON_AT and MQTT display power on Wayland)"
         fi
       fi
       ;;
@@ -9452,6 +9877,1039 @@ _apply_remote_config_overlay() {
   return 0
 }
 
+# ======================================================================
+# Home Assistant MQTT Auto-Discovery & Remote Control
+# ======================================================================
+_stop_mqtt_bridge() {
+  local -a pids=()
+  local p waited fp=""
+  if [ -n "${MQTT_BRIDGE_PID_FILE:-}" ] && [ -r "$MQTT_BRIDGE_PID_FILE" ]; then
+    IFS= read -r fp < "$MQTT_BRIDGE_PID_FILE" || true
+    fp=$(printf '%s' "$fp" | tr -d '\r\n[:space:]')
+    [[ "$fp" =~ ^[0-9]+$ ]] && pids+=( "$fp" )
+  fi
+  if [ -n "${MQTT_BRIDGE_PID:-}" ] && [[ "$MQTT_BRIDGE_PID" =~ ^[0-9]+$ ]]; then
+    if [ "${#pids[@]}" -eq 0 ] || [ "${pids[0]}" != "$MQTT_BRIDGE_PID" ]; then
+      pids+=( "$MQTT_BRIDGE_PID" )
+    fi
+  fi
+  for p in "${pids[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then
+      kill "$p" 2>/dev/null || true
+    fi
+  done
+  for p in "${pids[@]}"; do
+    waited=0
+    while kill -0 "$p" 2>/dev/null; do
+      sleep 0.2 2>/dev/null || sleep 1
+      waited=$((waited + 1))
+      if [ "$waited" -ge 15 ]; then
+        kill -9 "$p" 2>/dev/null || true
+        break
+      fi
+    done
+  done
+  if [ -n "${MQTT_BRIDGE_PID:-}" ]; then
+    wait "$MQTT_BRIDGE_PID" 2>/dev/null || true
+  fi
+  MQTT_BRIDGE_PID=""
+  [ -n "${MQTT_BRIDGE_PID_FILE:-}" ] && rm -f "$MQTT_BRIDGE_PID_FILE" 2>/dev/null || true
+  [ -n "${MQTT_BRIDGE_CFG:-}" ] && rm -f "$MQTT_BRIDGE_CFG" 2>/dev/null || true
+  return 0
+}
+
+_start_mqtt_bridge() {
+  [ -n "${MQTT_HOST:-}" ] || return 0
+  command -v python3 >/dev/null 2>&1 || { log "Warning: python3 not found — MQTT bridge disabled."; return 1; }
+  _stop_mqtt_bridge
+
+  local parent_pid="${1:-$$}"
+  local mqtt_dir
+  if declare -F _remote_config_cache_dir >/dev/null 2>&1; then
+    mqtt_dir=$(_remote_config_cache_dir)
+  else
+    mqtt_dir="${PROFILE_PERSIST_ROOT:-/tmp}"
+  fi
+  mkdir -p "$mqtt_dir" 2>/dev/null || { log "Warning: cannot create MQTT runtime dir $mqtt_dir"; return 1; }
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ]; then
+    chown "$GUI_USER":"$GUI_USER" "$mqtt_dir" 2>/dev/null || true
+  fi
+
+  local node_id
+  node_id=$(_mqtt_effective_node_id)
+  MQTT_CMD_FILE="${MQTT_CMD_FILE:-${mqtt_dir%/}/kiosk-monitor-mqtt.cmd}"
+  MQTT_BRIDGE_PID_FILE="${mqtt_dir%/}/kiosk-monitor-mqtt.pid"
+
+  local cfg_file
+  cfg_file=$(mktemp "${mqtt_dir%/}/.kiosk-monitor-mqtt.cfg.XXXXXX" 2>/dev/null) || {
+    log "Warning: cannot create MQTT bridge config file in $mqtt_dir"
+    return 1
+  }
+  chmod 0600 "$cfg_file" 2>/dev/null || true
+
+  local m1="${INSTANCE_MODE[1]:-${MODE:-chrome}}"
+  local m2="${INSTANCE_MODE[2]:-${MODE2:-}}"
+  local ul1="${INSTANCE_URL_LIST[1]:-${URL_LIST:-}}"
+  local ul2="${INSTANCE_URL_LIST[2]:-${URL_LIST_2:-}}"
+
+  # Pass secrets via 0600 JSON file (unlinked on bridge startup) rather than argv
+  # so MQTT_PASSWORD never appears in process listings and survives sudo env reset.
+  KM_MQTT_HOST="$MQTT_HOST" \
+  KM_MQTT_PORT="${MQTT_PORT:-1883}" \
+  KM_MQTT_TLS="${MQTT_TLS:-false}" \
+  KM_MQTT_TLS_INSECURE="${MQTT_TLS_INSECURE:-false}" \
+  KM_MQTT_USER="${MQTT_USER:-}" \
+  KM_MQTT_PASSWORD="${MQTT_PASSWORD:-}" \
+  KM_MQTT_TOPIC_PREFIX="${MQTT_TOPIC_PREFIX:-kiosk-monitor}" \
+  KM_MQTT_DISCOVERY_PREFIX="${MQTT_DISCOVERY_PREFIX-homeassistant}" \
+  KM_MQTT_NODE_ID="$node_id" \
+  KM_MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}" \
+  KM_MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}" \
+  KM_MQTT_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}" \
+  KM_MQTT_STATE_FILE="${STATE_FILE:-/dev/shm/kiosk-monitor.state}" \
+  KM_MQTT_CMD_FILE="$MQTT_CMD_FILE" \
+  KM_MQTT_PID_FILE="$MQTT_BRIDGE_PID_FILE" \
+  KM_MQTT_PARENT_PID="$parent_pid" \
+  KM_MQTT_VERSION="${SCRIPT_VERSION:-6.17.0}" \
+  KM_MQTT_M1="$m1" \
+  KM_MQTT_M2="$m2" \
+  KM_MQTT_UL1="$ul1" \
+  KM_MQTT_UL2="$ul2" \
+  python3 - "$cfg_file" <<'PY_MQTT_CFG'
+import json, os, sys
+
+e = os.environ
+instances = [
+    {
+        "id": 1,
+        "mode": e.get("KM_MQTT_M1", "chrome") or "chrome",
+        "has_playlist": (e.get("KM_MQTT_M1", "chrome") == "chrome") and bool(e.get("KM_MQTT_UL1", "").strip()),
+    }
+]
+m2 = e.get("KM_MQTT_M2", "").strip()
+if m2:
+    instances.append(
+        {
+            "id": 2,
+            "mode": m2,
+            "has_playlist": (m2 == "chrome") and bool(e.get("KM_MQTT_UL2", "").strip()),
+        }
+    )
+
+allowed_hosts = [
+    h.strip().strip("[]").lower()
+    for h in e.get("KM_MQTT_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+]
+
+cfg = {
+    "host": e.get("KM_MQTT_HOST", ""),
+    "port": int(e.get("KM_MQTT_PORT", "1883") or "1883"),
+    "tls": e.get("KM_MQTT_TLS", "false") == "true",
+    "tls_insecure": e.get("KM_MQTT_TLS_INSECURE", "false") == "true",
+    "user": e.get("KM_MQTT_USER", ""),
+    "password": e.get("KM_MQTT_PASSWORD", ""),
+    "topic_prefix": e.get("KM_MQTT_TOPIC_PREFIX", "kiosk-monitor") or "kiosk-monitor",
+    "discovery_prefix": e.get("KM_MQTT_DISCOVERY_PREFIX", ""),
+    "node_id": e.get("KM_MQTT_NODE_ID", "kiosk") or "kiosk",
+    "allow_commands": e.get("KM_MQTT_ALLOW_COMMANDS", "true") == "true",
+    "allow_navigate": e.get("KM_MQTT_ALLOW_NAVIGATE", "true") == "true",
+    "allowed_hosts": allowed_hosts,
+    "state_file": e.get("KM_MQTT_STATE_FILE", ""),
+    "cmd_file": e.get("KM_MQTT_CMD_FILE", ""),
+    "pid_file": e.get("KM_MQTT_PID_FILE", ""),
+    "parent_pid": int(e.get("KM_MQTT_PARENT_PID", "0") or "0"),
+    "version": e.get("KM_MQTT_VERSION", "6.17.0"),
+    "instances": instances,
+}
+
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, json.dumps(cfg).encode("utf-8"))
+finally:
+    os.close(fd)
+PY_MQTT_CFG
+
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ]; then
+    chown "$GUI_USER":"$GUI_USER" "$cfg_file" 2>/dev/null || true
+  fi
+  MQTT_BRIDGE_CFG="$cfg_file"
+
+  local -a _mqtt_exec=()
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ] \
+     && [ "${EUID:-$(id -u)}" -ne "${GUI_UID:-999999}" ] 2>/dev/null; then
+    if declare -F as_gui >/dev/null 2>&1; then
+      _mqtt_exec=( as_gui )
+    else
+      _mqtt_exec=( sudo -n -u "$GUI_USER" )
+    fi
+  fi
+
+  # Close FD 200 (flock) so the MQTT bridge never holds the watchdog daemon lock.
+  ${_mqtt_exec[@]+"${_mqtt_exec[@]}"} python3 - "$cfg_file" <<'PY_MQTT_BRIDGE' 200>&- &
+import fcntl, json, os, re, select, signal, socket, ssl, struct, sys, time
+from urllib.parse import urlparse
+
+def log_msg(msg):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        sys.stdout.write(f"{ts} [mqtt] {msg}\n")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+def redact_url(u):
+    try:
+        p = urlparse(u)
+        if p.username or p.password:
+            host = p.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            netloc = f"***@{host}" + (f":{p.port}" if p.port else "")
+            u = p._replace(netloc=netloc).geturl()
+    except Exception:
+        pass
+    return re.sub(
+        r"([?&](?:api_key|apikey|token|access_token|auth_token|password|passwd|pass|secret)=)[^&#]*",
+        r"\1***",
+        u,
+        flags=re.I,
+    )
+
+def encode_rem_len(n):
+    out = bytearray()
+    while True:
+        b = n % 128
+        n //= 128
+        if n > 0:
+            b |= 0x80
+        out.append(b)
+        if n == 0:
+            break
+    return bytes(out)
+
+def encode_str(s):
+    raw = s.encode("utf-8")
+    return struct.pack("!H", len(raw)) + raw
+
+def build_connect(client_id, will_topic, will_msg, user, password, keepalive):
+    flags = 0x02 | 0x04 | 0x20  # CleanSession, WillFlag, WillQoS=0, WillRetain
+    has_user = bool(user) or bool(password)
+    has_pass = bool(password)
+    if has_user:
+        flags |= 0x80
+    if has_pass:
+        flags |= 0x40
+    var_hdr = encode_str("MQTT") + bytes([4, flags]) + struct.pack("!H", keepalive)
+    payload = encode_str(client_id) + encode_str(will_topic) + encode_str(will_msg)
+    if has_user:
+        payload += encode_str(user)
+    if has_pass:
+        payload += encode_str(password)
+    body = var_hdr + payload
+    return bytes([0x10]) + encode_rem_len(len(body)) + body
+
+def build_publish(topic, payload, retain=False):
+    b_payload = payload.encode("utf-8") if isinstance(payload, str) else payload
+    body = encode_str(topic) + b_payload
+    hdr = 0x30 | (0x01 if retain else 0x00)
+    return bytes([hdr]) + encode_rem_len(len(body)) + body
+
+def build_subscribe(packet_id, topic_filter):
+    body = struct.pack("!H", packet_id) + encode_str(topic_filter) + bytes([0])
+    return bytes([0x82]) + encode_rem_len(len(body)) + body
+
+def build_puback(packet_id):
+    return b"\x40\x02" + struct.pack("!H", packet_id)
+
+def pop_packet(buf):
+    if len(buf) < 2:
+        return None
+    hdr = buf[0]
+    mult = 1
+    rem_len = 0
+    idx = 1
+    while True:
+        if idx >= len(buf):
+            return None
+        b = buf[idx]
+        idx += 1
+        rem_len += (b & 0x7F) * mult
+        if (b & 0x80) == 0:
+            break
+        mult *= 128
+        if idx > 5:
+            raise ValueError("malformed MQTT remaining length")
+    if rem_len > 2 * 1024 * 1024:
+        raise ValueError("MQTT packet exceeds safety limit")
+    total = idx + rem_len
+    if len(buf) < total:
+        return None
+    body = bytes(buf[idx:total])
+    del buf[:total]
+    return hdr, body
+
+def parse_publish_body(hdr, body):
+    if len(body) < 2:
+        return None, None, None
+    tlen = struct.unpack("!H", body[:2])[0]
+    pos = 2 + tlen
+    if pos > len(body):
+        return None, None, None
+    topic = body[2:pos].decode("utf-8", "replace")
+    qos = (hdr >> 1) & 0x03
+    pkt_id = None
+    if qos > 0:
+        if pos + 2 > len(body):
+            return None, None, None
+        pkt_id = struct.unpack("!H", body[pos:pos + 2])[0]
+        pos += 2
+    return topic, body[pos:], (qos, pkt_id)
+
+def to_int(val, default=0):
+    if isinstance(val, str) and val.isdigit():
+        return int(val)
+    return default
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(1)
+    cfg_path = sys.argv[1]
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    finally:
+        try:
+            os.unlink(cfg_path)
+        except OSError:
+            pass
+
+    pid_file = cfg.get("pid_file") or ""
+    if pid_file:
+        try:
+            pfd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(pfd, 0o600)
+                os.write(pfd, f"{os.getpid()}\n".encode("ascii"))
+            finally:
+                os.close(pfd)
+        except OSError:
+            pass
+
+    stop_flag = False
+
+    def _on_stop(_signum, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    host = cfg["host"]
+    port = int(cfg["port"])
+    use_tls = bool(cfg["tls"])
+    tls_insecure = bool(cfg["tls_insecure"])
+    user = cfg.get("user") or ""
+    password = cfg.get("password") or ""
+    topic_prefix = cfg.get("topic_prefix") or "kiosk-monitor"
+    discovery_prefix = cfg.get("discovery_prefix") or ""
+    node_id = cfg.get("node_id") or "kiosk"
+    allow_commands = bool(cfg.get("allow_commands", True))
+    allow_navigate = bool(cfg.get("allow_navigate", True))
+    allowed_hosts = set(cfg.get("allowed_hosts") or [])
+    state_file = cfg.get("state_file") or ""
+    cmd_file = cfg.get("cmd_file") or ""
+    parent_pid = int(cfg.get("parent_pid") or 0)
+    version = cfg.get("version") or "6.17.0"
+    instances = cfg.get("instances") or [{"id": 1, "mode": "chrome", "has_playlist": False}]
+
+    base_topic = f"{topic_prefix}/{node_id}"
+    avail_topic = f"{base_topic}/availability"
+    cmd_prefix = f"{base_topic}/cmd/"
+    client_id = f"kiosk-monitor-{node_id}"
+    keepalive = 60
+
+    device = {
+        "identifiers": [f"kiosk_monitor_{node_id}"],
+        "name": f"kiosk-monitor ({node_id})",
+        "manufacturer": "kiosk-monitor",
+        "model": "Raspberry Pi Kiosk",
+        "sw_version": version,
+    }
+
+    def enqueue_cmd(line):
+        if not cmd_file:
+            return
+        lock_path = cmd_file + ".lock"
+        lfd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            try:
+                os.fchmod(lfd, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            cfd = os.open(cmd_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(cfd, 0o600)
+                os.write(cfd, (line + "\n").encode("utf-8"))
+            finally:
+                os.close(cfd)
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lfd)
+        if parent_pid > 1:
+            try:
+                os.kill(parent_pid, signal.SIGUSR1)
+            except OSError:
+                pass
+
+    def validate_navigate_url(raw_url):
+        if not isinstance(raw_url, str):
+            return None
+        u = raw_url.strip()
+        if not u or len(u) > 4096 or u.startswith("-"):
+            return None
+        if re.search(r"[\s\x00-\x1f\x7f]", u):
+            return None
+        if not re.match(r"^https?://", u, re.I):
+            return None
+        scheme, sep, rest = u.partition("://")
+        u = scheme.lower() + sep + rest
+        p = urlparse(u)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return None
+        if allowed_hosts and p.hostname.lower() not in allowed_hosts:
+            return None
+        return u
+
+    def handle_command(topic, payload_bytes):
+        if not allow_commands or not topic.startswith(cmd_prefix):
+            return
+        sub = topic[len(cmd_prefix):]
+        raw = payload_bytes.decode("utf-8", "replace").strip()
+
+        if sub == "display":
+            val = raw.lower()
+            if val == "on":
+                log_msg("command received: display ON")
+                enqueue_cmd("display_on")
+            elif val == "off":
+                log_msg("command received: display OFF")
+                enqueue_cmd("display_off")
+            else:
+                log_msg(f"ignoring invalid cmd/display payload: {raw[:32]!r}")
+        elif sub == "restart":
+            val = raw.lower()
+            if val in ("", "all"):
+                log_msg("command received: restart all")
+                enqueue_cmd("restart all")
+            elif val in ("1", "2"):
+                log_msg(f"command received: restart {val}")
+                enqueue_cmd(f"restart {val}")
+            else:
+                log_msg(f"ignoring invalid cmd/restart payload: {raw[:32]!r}")
+        elif sub == "next":
+            val = raw.lower()
+            if val == "":
+                log_msg("command received: next 1")
+                enqueue_cmd("next 1")
+            elif val in ("1", "2", "all"):
+                log_msg(f"command received: next {val}")
+                enqueue_cmd(f"next {val}")
+            else:
+                log_msg(f"ignoring invalid cmd/next payload: {raw[:32]!r}")
+        elif sub == "navigate":
+            if not allow_navigate:
+                log_msg("ignoring cmd/navigate (MQTT_ALLOW_NAVIGATE=false)")
+                return
+            inst_id = "1"
+            duration = 0
+            raw_url = raw
+            if raw.startswith("{"):
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    log_msg("ignoring malformed JSON on cmd/navigate")
+                    return
+                if not isinstance(obj, dict):
+                    log_msg("ignoring non-object JSON on cmd/navigate")
+                    return
+                inst_val = obj.get("instance", 1)
+                if isinstance(inst_val, bool):
+                    log_msg("ignoring invalid instance in cmd/navigate")
+                    return
+                inst_str = str(inst_val).strip()
+                if inst_str not in ("1", "2"):
+                    log_msg(f"ignoring invalid instance {inst_str!r} in cmd/navigate")
+                    return
+                inst_id = inst_str
+                dur_val = obj.get("duration", 0)
+                if isinstance(dur_val, bool):
+                    log_msg("ignoring invalid duration in cmd/navigate")
+                    return
+                try:
+                    if isinstance(dur_val, int):
+                        dur_i = dur_val
+                    elif isinstance(dur_val, str) and re.fullmatch(r"-?[0-9]+", dur_val.strip()):
+                        dur_i = int(dur_val.strip())
+                    else:
+                        raise ValueError("bad duration")
+                except ValueError:
+                    log_msg("ignoring non-integer duration in cmd/navigate")
+                    return
+                duration = max(0, min(86400, dur_i))
+                raw_url = obj.get("url", "")
+            safe_nav = validate_navigate_url(raw_url)
+            if not safe_nav:
+                log_msg(f"rejected cmd/navigate URL: {redact_url(str(raw_url))[:120]}")
+                return
+            log_msg(f"command received: navigate instance={inst_id} duration={duration}s url={redact_url(safe_nav)}")
+            enqueue_cmd(f"navigate {inst_id} {duration} {safe_nav}")
+
+    def build_discovery_messages():
+        if not discovery_prefix:
+            return []
+        msgs = []
+        avail_fields = {
+            "availability_topic": avail_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device,
+        }
+        for inst in instances:
+            iid = inst["id"]
+            st_topic = f"{base_topic}/state/{iid}"
+            msgs.append((
+                f"{discovery_prefix}/sensor/kiosk_monitor_{node_id}/status_{iid}/config",
+                json.dumps({
+                    "name": f"Display {iid} Status",
+                    "unique_id": f"kiosk_monitor_{node_id}_status_{iid}",
+                    "state_topic": st_topic,
+                    "value_template": "{{ value_json.verdict }}",
+                    "json_attributes_topic": st_topic,
+                    "icon": "mdi:monitor-eye",
+                    **avail_fields,
+                }, sort_keys=True),
+            ))
+            msgs.append((
+                f"{discovery_prefix}/sensor/kiosk_monitor_{node_id}/memory_{iid}/config",
+                json.dumps({
+                    "name": f"Display {iid} Memory",
+                    "unique_id": f"kiosk_monitor_{node_id}_memory_{iid}",
+                    "state_topic": st_topic,
+                    "value_template": "{{ value_json.rss_mb }}",
+                    "unit_of_measurement": "MiB",
+                    "device_class": "data_size",
+                    "state_class": "measurement",
+                    "icon": "mdi:memory",
+                    **avail_fields,
+                }, sort_keys=True),
+            ))
+        if allow_commands:
+            msgs.append((
+                f"{discovery_prefix}/switch/kiosk_monitor_{node_id}/display/config",
+                json.dumps({
+                    "name": "Display Power",
+                    "unique_id": f"kiosk_monitor_{node_id}_display",
+                    "command_topic": f"{base_topic}/cmd/display",
+                    "state_topic": f"{base_topic}/state/display",
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
+                    "state_on": "ON",
+                    "state_off": "OFF",
+                    "icon": "mdi:monitor",
+                    **avail_fields,
+                }, sort_keys=True),
+            ))
+            for inst in instances:
+                iid = inst["id"]
+                msgs.append((
+                    f"{discovery_prefix}/button/kiosk_monitor_{node_id}/restart_{iid}/config",
+                    json.dumps({
+                        "name": f"Restart Display {iid}",
+                        "unique_id": f"kiosk_monitor_{node_id}_restart_{iid}",
+                        "command_topic": f"{base_topic}/cmd/restart",
+                        "payload_press": str(iid),
+                        "icon": "mdi:restart",
+                        **avail_fields,
+                    }, sort_keys=True),
+                ))
+                if inst.get("has_playlist"):
+                    msgs.append((
+                        f"{discovery_prefix}/button/kiosk_monitor_{node_id}/next_{iid}/config",
+                        json.dumps({
+                            "name": f"Next Slide {iid}",
+                            "unique_id": f"kiosk_monitor_{node_id}_next_{iid}",
+                            "command_topic": f"{base_topic}/cmd/next",
+                            "payload_press": str(iid),
+                            "icon": "mdi:skip-next",
+                            **avail_fields,
+                        }, sort_keys=True),
+                    ))
+        return msgs
+
+    def read_state_payloads():
+        if not state_file or not os.path.isfile(state_file):
+            return []
+        st = {}
+        try:
+            with open(state_file, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.rstrip("\r\n")
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        st[k] = v
+        except OSError:
+            return []
+        if not st:
+            return []
+        ids_raw = st.get("STATE_IDS", "").split()
+        ids = [i for i in ids_raw if i.isdigit()] or [str(inst["id"]) for inst in instances]
+        all_insts = {}
+        out = []
+        all_off = True
+        for iid in ids:
+            pfx = f"STATE_{iid}_"
+            verdict = st.get(pfx + "VERDICT", "unknown")
+            if verdict != "display-off":
+                all_off = False
+            inst_obj = {
+                "verdict": verdict,
+                "active_url": st.get(pfx + "ACTIVE_URL", ""),
+                "mode": st.get(pfx + "MODE", ""),
+                "target_output": st.get(pfx + "TARGET", ""),
+                "actual_output": st.get(pfx + "ACTUAL", "unknown"),
+                "window": st.get(pfx + "WINDOW", "unknown"),
+                "health_fails": to_int(st.get(pfx + "HEALTH_FAILS", "0")),
+                "stall_count": to_int(st.get(pfx + "STALL", "0")),
+                "rss_mb": to_int(st.get(pfx + "RSS_MB", "0")),
+                "playlist_index": to_int(st.get(pfx + "PLAYLIST_INDEX", "1"), 1),
+                "playlist_total": to_int(st.get(pfx + "PLAYLIST_TOTAL", "1"), 1),
+            }
+            all_insts[iid] = inst_obj
+            out.append((f"{base_topic}/state/{iid}", json.dumps(inst_obj, sort_keys=True)))
+        disp = st.get("STATE_DISPLAY_POWER", "")
+        if disp not in ("ON", "OFF"):
+            disp = "OFF" if (ids and all_off) else "ON"
+        out.append((f"{base_topic}/state/display", disp))
+        summary = {
+            "node_id": node_id,
+            "version": version,
+            "display_power": disp,
+            "instances": all_insts,
+        }
+        out.append((f"{base_topic}/state", json.dumps(summary, sort_keys=True)))
+        return out
+
+    def open_connection():
+        raw_sock = socket.create_connection((host, port), timeout=10.0)
+        if use_tls:
+            ctx = ssl.create_default_context()
+            if tls_insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+        sock.settimeout(10.0)
+        sock.sendall(build_connect(client_id, avail_topic, "offline", user, password, keepalive))
+        buf = bytearray()
+        deadline = time.monotonic() + 10.0
+        while True:
+            pkt = pop_packet(buf)
+            if pkt is not None:
+                hdr, body = pkt
+                if (hdr >> 4) != 2 or len(body) != 2:
+                    raise ValueError("unexpected packet instead of CONNACK")
+                rc = body[1]
+                if rc != 0:
+                    reasons = {
+                        1: "unacceptable protocol version",
+                        2: "identifier rejected",
+                        3: "broker unavailable",
+                        4: "bad username or password",
+                        5: "not authorized",
+                    }
+                    raise ConnectionError(f"CONNACK rejected (code {rc}: {reasons.get(rc, 'unknown')})")
+                return sock, buf
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out waiting for CONNACK")
+            sock.settimeout(rem)
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("broker closed connection during handshake")
+            buf.extend(chunk)
+
+    backoff = 2
+    pkt_counter = 1
+    try:
+        while not stop_flag:
+            sock = None
+            try:
+                sock, buf = open_connection()
+                backoff = 2
+                log_msg(f"connected to {host}:{port} ({'TLS' if use_tls else 'plain'}, node={node_id})")
+                sock.settimeout(5.0)
+                sock.sendall(build_publish(avail_topic, "online", retain=True))
+                for d_topic, d_payload in build_discovery_messages():
+                    sock.sendall(build_publish(d_topic, d_payload, retain=True))
+                if allow_commands:
+                    sock.sendall(build_subscribe(pkt_counter, f"{base_topic}/cmd/#"))
+                    pkt_counter = (pkt_counter % 65535) + 1
+
+                last_published = {}
+                last_mtime = None
+                last_state_poll = 0.0
+                last_tx = time.monotonic()
+                ping_pending = False
+                ping_sent_at = 0.0
+
+                def publish_state_if_needed(force=False):
+                    nonlocal last_mtime, last_state_poll, last_tx
+                    now_m = time.monotonic()
+                    cur_mtime = None
+                    if state_file:
+                        try:
+                            cur_mtime = os.stat(state_file).st_mtime_ns
+                        except OSError:
+                            cur_mtime = None
+                    if not force and cur_mtime == last_mtime and (now_m - last_state_poll) < 5.0:
+                        return
+                    last_mtime = cur_mtime
+                    last_state_poll = now_m
+                    for s_topic, s_payload in read_state_payloads():
+                        if last_published.get(s_topic) != s_payload:
+                            sock.settimeout(5.0)
+                            sock.sendall(build_publish(s_topic, s_payload, retain=True))
+                            last_published[s_topic] = s_payload
+                            last_tx = time.monotonic()
+
+                publish_state_if_needed(force=True)
+
+                while not stop_flag:
+                    # Drain any complete packets already buffered before blocking in select.
+                    while True:
+                        pkt = pop_packet(buf)
+                        if pkt is None:
+                            break
+                        hdr, body = pkt
+                        ptype = hdr >> 4
+                        if ptype == 3:  # PUBLISH
+                            p_topic, p_payload, qos_info = parse_publish_body(hdr, body)
+                            if p_topic is not None:
+                                qos, pid = qos_info
+                                if qos == 1 and pid is not None:
+                                    sock.settimeout(5.0)
+                                    sock.sendall(build_puback(pid))
+                                    last_tx = time.monotonic()
+                                handle_command(p_topic, p_payload)
+                        elif ptype == 13:  # PINGRESP
+                            ping_pending = False
+
+                    now_m = time.monotonic()
+                    if ping_pending and (now_m - ping_sent_at) > 20.0:
+                        raise TimeoutError("MQTT keepalive PINGRESP timeout")
+                    if not ping_pending and (now_m - last_tx) >= (keepalive // 2):
+                        sock.settimeout(5.0)
+                        sock.sendall(b"\xC0\x00")
+                        last_tx = now_m
+                        ping_sent_at = now_m
+                        ping_pending = True
+
+                    publish_state_if_needed(force=False)
+
+                    # Always drain buffered SSL plaintext before select() so TLS never stalls.
+                    has_ssl_pending = hasattr(sock, "pending") and sock.pending() > 0
+                    if has_ssl_pending:
+                        readable = True
+                    else:
+                        rlist, _, _ = select.select([sock], [], [], 1.0)
+                        readable = bool(rlist)
+                    if readable:
+                        sock.settimeout(2.0)
+                        try:
+                            chunk = sock.recv(65536)
+                        except (socket.timeout, ssl.SSLWantReadError, BlockingIOError):
+                            continue
+                        if not chunk:
+                            raise EOFError("broker closed connection")
+                        buf.extend(chunk)
+
+                # Clean shutdown: publish offline explicitly because brokers skip LWT on DISCONNECT.
+                try:
+                    sock.settimeout(2.0)
+                    sock.sendall(build_publish(avail_topic, "offline", retain=True))
+                    sock.sendall(b"\xE0\x00")
+                except OSError:
+                    pass
+            except Exception as exc:
+                if not stop_flag:
+                    log_msg(f"broker {host}:{port} error ({exc}) — retrying in {backoff}s")
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+            if stop_flag:
+                break
+            sleep_end = time.monotonic() + backoff
+            backoff = min(backoff * 2, 60)
+            while not stop_flag and time.monotonic() < sleep_end:
+                time.sleep(min(0.25, max(0.0, sleep_end - time.monotonic())))
+    finally:
+        if pid_file:
+            try:
+                os.unlink(pid_file)
+            except OSError:
+                pass
+
+if __name__ == "__main__":
+    main()
+PY_MQTT_BRIDGE
+  MQTT_BRIDGE_PID=$!
+  log "MQTT bridge started (PID=$MQTT_BRIDGE_PID, broker=${MQTT_HOST}:${MQTT_PORT}, node=${node_id})"
+  return 0
+}
+
+_MQTT_DRAINED_COUNT=0
+_MQTT_NAV_RETURNED=0
+
+_mqtt_navigate_instance() {
+  local id=$1 duration=${2:-0} url=${3:-} now=${4:-$(date +%s)}
+  [ "${MQTT_ALLOW_COMMANDS:-true}" = "true" ] && [ "${MQTT_ALLOW_NAVIGATE:-true}" = "true" ] || return 1
+  [[ "$id" =~ ^[12]$ ]] || return 1
+  [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || {
+    log_instance "$id" "MQTT navigate skipped — instance is not Chrome (mode=${INSTANCE_MODE[$id]:-unset})"
+    return 1
+  }
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$url"; then
+    log_instance "$id" "MQTT navigate rejected — unsafe URL"
+    return 1
+  fi
+  local scheme_lc
+  scheme_lc=$(printf '%s' "${url%%://*}" | tr '[:upper:]' '[:lower:]')
+  case "$scheme_lc" in
+    http|https)
+      [[ "$url" == *"://"* ]] || return 1
+      url="${scheme_lc}://${url#*://}"
+      ;;
+    *)
+      log_instance "$id" "MQTT navigate rejected — disallowed URL scheme"
+      return 1
+      ;;
+  esac
+  if declare -F _mqtt_host_allowed >/dev/null 2>&1 && ! _mqtt_host_allowed "$url"; then
+    log_instance "$id" "MQTT navigate rejected — host not in MQTT_NAVIGATE_ALLOWED_HOSTS"
+    return 1
+  fi
+  if ! [[ "$duration" =~ ^[0-9]+$ ]]; then
+    duration=0
+  fi
+  [ "$duration" -gt 86400 ] && duration=86400
+
+  local explicit_port=""
+  if [ -n "${DEVTOOLS_REMOTE_PORT:-}" ] && [[ "$DEVTOOLS_REMOTE_PORT" =~ ^[0-9]+$ ]]; then
+    explicit_port="$DEVTOOLS_REMOTE_PORT"
+    if [ "$id" -gt 1 ]; then
+      explicit_port=$((explicit_port + id - 1))
+    fi
+  fi
+
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
+
+  if _chrome_cdp_navigate "${INSTANCE_PROFILE_DIR[$id]}" "$url" "$explicit_port"; then
+    if [ "$duration" -gt 0 ]; then
+      # Keep the original pre-popup URL when back-to-back timed popups overlap.
+      if [ -z "${INSTANCE_NAV_RETURN_URL[$id]:-}" ]; then
+        INSTANCE_NAV_RETURN_URL[$id]="${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}"
+      fi
+      INSTANCE_NAV_RETURN_AT[$id]=$((now + duration))
+      log_instance "$id" "MQTT navigated to $safe_url (auto-return in ${duration}s)"
+    else
+      INSTANCE_NAV_RETURN_AT[$id]=0
+      INSTANCE_NAV_RETURN_URL[$id]=""
+      log_instance "$id" "MQTT navigated to $safe_url"
+    fi
+    INSTANCE_ACTIVE_URL[$id]="$url"
+    INSTANCE_ON_WAITING_PAGE[$id]="no"
+    INSTANCE_LAST_HASH[$id]=""
+    INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_FAIL_COUNT[$id]=0
+    INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+    return 0
+  fi
+  log_instance "$id" "MQTT CDP navigation failed for $safe_url"
+  return 1
+}
+
+_mqtt_check_nav_returns() {
+  local now=${1:-$(date +%s)} id ret_url explicit_port safe_ret
+  _MQTT_NAV_RETURNED=0
+  for id in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || continue
+    [ "${INSTANCE_NAV_RETURN_AT[$id]:-0}" -gt 0 ] || continue
+    [ "$now" -ge "${INSTANCE_NAV_RETURN_AT[$id]}" ] || continue
+    ret_url="${INSTANCE_NAV_RETURN_URL[$id]:-${INSTANCE_URL[$id]:-}}"
+    INSTANCE_NAV_RETURN_AT[$id]=0
+    INSTANCE_NAV_RETURN_URL[$id]=""
+    [ -n "$ret_url" ] || continue
+    explicit_port=""
+    if [ -n "${DEVTOOLS_REMOTE_PORT:-}" ] && [[ "$DEVTOOLS_REMOTE_PORT" =~ ^[0-9]+$ ]]; then
+      explicit_port="$DEVTOOLS_REMOTE_PORT"
+      if [[ "$id" =~ ^[0-9]+$ ]] && [ "$id" -gt 1 ]; then
+        explicit_port=$((explicit_port + id - 1))
+      fi
+    fi
+    safe_ret="$ret_url"
+    declare -F _redact_url_credentials >/dev/null 2>&1 && safe_ret=$(_redact_url_credentials "$ret_url")
+    if _chrome_cdp_navigate "${INSTANCE_PROFILE_DIR[$id]}" "$ret_url" "$explicit_port"; then
+      INSTANCE_ACTIVE_URL[$id]="$ret_url"
+      INSTANCE_ON_WAITING_PAGE[$id]="no"
+      INSTANCE_LAST_HASH[$id]=""
+      INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_FAIL_COUNT[$id]=0
+      INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+      log_instance "$id" "MQTT popup timer expired — returned to $safe_ret"
+      _MQTT_NAV_RETURNED=$((_MQTT_NAV_RETURNED + 1))
+    else
+      log_instance "$id" "MQTT popup auto-return CDP navigation failed for $safe_ret"
+    fi
+  done
+  return 0
+}
+
+_drain_mqtt_commands() {
+  _MQTT_DRAINED_COUNT=0
+  local cmd_file="${MQTT_CMD_FILE:-${PROFILE_PERSIST_ROOT%/}/kiosk-monitor-mqtt.cmd}"
+  [ -s "$cmd_file" ] || return 0
+  if [ "${MQTT_ALLOW_COMMANDS:-true}" != "true" ]; then
+    rm -f "$cmd_file" 2>/dev/null || true
+    return 0
+  fi
+  local lock_file="${cmd_file}.lock"
+  local drain_tmp="${cmd_file}.drain.$$"
+  local moved="no"
+  if command -v flock >/dev/null 2>&1; then
+    (
+      umask 077
+      exec 201>"$lock_file"
+      flock -x 201 2>/dev/null || true
+      if [ -f "$cmd_file" ]; then
+        mv -f "$cmd_file" "$drain_tmp" 2>/dev/null
+      fi
+    ) && [ -f "$drain_tmp" ] && moved="yes"
+  fi
+  if [ "$moved" != "yes" ] && [ -f "$cmd_file" ]; then
+    mv -f "$cmd_file" "$drain_tmp" 2>/dev/null && moved="yes" || true
+  fi
+  [ "$moved" = "yes" ] && [ -f "$drain_tmp" ] || return 0
+
+  local line verb arg1 arg2 arg3 id now
+  now=$(date +%s)
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [ -n "$line" ] || continue
+    verb=""; arg1=""; arg2=""; arg3=""
+    IFS=' ' read -r verb arg1 arg2 arg3 <<< "$line"
+    case "$verb" in
+      display_off)
+        _DISPLAY_MANUAL_STATE="off"
+        if [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ] && [ -z "${_DISPLAY_SCHED_PREV:-}" ]; then
+          if _is_in_display_off_window "$DISPLAY_OFF_AT" "$DISPLAY_ON_AT"; then
+            _DISPLAY_SCHED_PREV="off"
+          else
+            _DISPLAY_SCHED_PREV="on"
+          fi
+        fi
+        for id in "${INSTANCES[@]}"; do
+          if _set_display_power "$id" off; then
+            INSTANCE_DISPLAY_OFF[$id]="yes"
+            INSTANCE_OUTPUT_MISS[$id]=0
+            INSTANCE_STALL_COUNT[$id]=0
+            INSTANCE_NO_WINDOW_COUNT[$id]=0
+            log_instance "$id" "display turned off via MQTT"
+          else
+            log_instance "$id" "MQTT display_off failed (wlopm/xset unavailable or failed)"
+          fi
+        done
+        _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        ;;
+      display_on)
+        _DISPLAY_MANUAL_STATE="on"
+        if [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ] && [ -z "${_DISPLAY_SCHED_PREV:-}" ]; then
+          if _is_in_display_off_window "$DISPLAY_OFF_AT" "$DISPLAY_ON_AT"; then
+            _DISPLAY_SCHED_PREV="off"
+          else
+            _DISPLAY_SCHED_PREV="on"
+          fi
+        fi
+        for id in "${INSTANCES[@]}"; do
+          _set_display_power "$id" on || true
+          INSTANCE_DISPLAY_OFF[$id]="no"
+          INSTANCE_LAST_HASH[$id]=""
+          INSTANCE_STALL_COUNT[$id]=0
+          INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+          log_instance "$id" "display turned on via MQTT"
+        done
+        _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        ;;
+      restart)
+        case "${arg1:-all}" in
+          all)
+            for id in "${INSTANCES[@]}"; do
+              restart_instance "$id" || true
+            done
+            _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+            ;;
+          1|2)
+            if [ -n "${INSTANCE_MODE[$arg1]:-}" ]; then
+              restart_instance "$arg1" || true
+              _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+            fi
+            ;;
+        esac
+        ;;
+      next)
+        case "${arg1:-1}" in
+          all)
+            for id in "${INSTANCES[@]}"; do
+              if _instance_playlist_active "$id"; then
+                INSTANCE_NAV_RETURN_AT[$id]=0
+                INSTANCE_NAV_RETURN_URL[$id]=""
+                _rotate_playlist_instance "$id" "$now" || true
+                _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+              fi
+            done
+            ;;
+          1|2)
+            if [ -n "${INSTANCE_MODE[$arg1]:-}" ] && _instance_playlist_active "$arg1"; then
+              INSTANCE_NAV_RETURN_AT[$arg1]=0
+              INSTANCE_NAV_RETURN_URL[$arg1]=""
+              _rotate_playlist_instance "$arg1" "$now" || true
+              _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+            fi
+            ;;
+        esac
+        ;;
+      navigate)
+        if _mqtt_navigate_instance "$arg1" "$arg2" "$arg3" "$now"; then
+          _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        fi
+        ;;
+    esac
+  done < "$drain_tmp"
+  rm -f "$drain_tmp" 2>/dev/null || true
+  return 0
+}
+
 _doctor_check_remote_config() {
   [ -n "${REMOTE_CONFIG_URL:-}" ] || return 0
   local eff_url err_msg
@@ -9504,6 +10962,84 @@ _doctor_check_remote_config() {
     doctor_ok "remote config cache present at $cache_file (status=${st:-cached}, source=${src:-cache}, last_sync=${ts:-0})"
   else
     doctor_warn "no remote config cache yet at $cache_file (will populate on first --run sync)"
+  fi
+}
+
+_doctor_check_mqtt() {
+  [ -n "${MQTT_HOST:-}" ] || return 0
+  local node_id proto="plain" perms=""
+  node_id=$(_mqtt_effective_node_id)
+  if [ "${MQTT_TLS:-false}" = "true" ]; then
+    proto="TLS"
+    [ "${MQTT_TLS_INSECURE:-false}" = "true" ] && proto="TLS (insecure)"
+  fi
+  doctor_ok "MQTT configured: ${MQTT_HOST}:${MQTT_PORT:-1883} (${proto}, node=${node_id}, prefix=${MQTT_TOPIC_PREFIX:-kiosk-monitor}, discovery=${MQTT_DISCOVERY_PREFIX:-disabled}, commands=${MQTT_ALLOW_COMMANDS:-true}, navigate=${MQTT_ALLOW_NAVIGATE:-true})"
+
+  if [ -n "${MQTT_PASSWORD_FILE:-}" ]; then
+    if [ ! -r "$MQTT_PASSWORD_FILE" ]; then
+      doctor_error "MQTT_PASSWORD_FILE is not readable: $MQTT_PASSWORD_FILE"
+    else
+      perms=$(stat -c %a "$MQTT_PASSWORD_FILE" 2>/dev/null || stat -f %Lp "$MQTT_PASSWORD_FILE" 2>/dev/null || echo "")
+      if [[ "$perms" =~ ^[0-9]+$ ]] && [ $(( 8#$perms & 8#077 )) -ne 0 ]; then
+        doctor_warn "MQTT_PASSWORD_FILE $MQTT_PASSWORD_FILE has permissive mode $perms — run chmod 0600"
+      else
+        doctor_ok "MQTT_PASSWORD_FILE readable with restricted permissions: $MQTT_PASSWORD_FILE"
+      fi
+    fi
+  fi
+
+  if [ -n "${MQTT_PASSWORD:-}" ] && [ -f "$CONFIG_FILE" ] \
+     && grep -Eq "^MQTT_PASSWORD=([^'\"[:space:]]|'[^']+'|\"[^\"]+\")" "$CONFIG_FILE" 2>/dev/null; then
+    perms=$(stat -c %a "$CONFIG_FILE" 2>/dev/null || stat -f %Lp "$CONFIG_FILE" 2>/dev/null || echo "")
+    if [[ "$perms" =~ ^[0-9]+$ ]] && [ $(( 8#$perms & 8#007 )) -ne 0 ]; then
+      doctor_warn "config file $CONFIG_FILE contains MQTT_PASSWORD and is world-readable (mode $perms) — run chmod 0640 or move password to a 0600 MQTT_PASSWORD_FILE"
+    fi
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    local probe_out="" probe_rc=0
+    probe_out=$(KM_MQTT_HOST="$MQTT_HOST" KM_MQTT_PORT="${MQTT_PORT:-1883}" \
+      KM_MQTT_TLS="${MQTT_TLS:-false}" KM_MQTT_TLS_INSECURE="${MQTT_TLS_INSECURE:-false}" \
+      python3 - <<'PY' 2>&1
+import os, socket, ssl, sys
+
+host = os.environ["KM_MQTT_HOST"]
+port = int(os.environ.get("KM_MQTT_PORT", "1883") or "1883")
+use_tls = os.environ.get("KM_MQTT_TLS", "false") == "true"
+insecure = os.environ.get("KM_MQTT_TLS_INSECURE", "false") == "true"
+
+sock = None
+try:
+    raw = socket.create_connection((host, port), timeout=3.0)
+    if use_tls:
+        ctx = ssl.create_default_context()
+        if insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(raw, server_hostname=host)
+    else:
+        sock = raw
+except ssl.SSLCertVerificationError as exc:
+    print(f"tls-verify:{exc}")
+    sys.exit(2)
+except Exception as exc:
+    print(str(exc))
+    sys.exit(1)
+finally:
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+PY
+    ) || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ]; then
+      doctor_ok "MQTT broker ${MQTT_HOST}:${MQTT_PORT:-1883} TCP reachable (${proto})"
+    elif [ "$probe_rc" -eq 2 ]; then
+      doctor_warn "MQTT broker ${MQTT_HOST}:${MQTT_PORT:-1883} TLS certificate verification failed (${probe_out#tls-verify:}) — install CA cert or set MQTT_TLS_INSECURE=true for self-signed LAN brokers"
+    else
+      doctor_warn "MQTT broker ${MQTT_HOST}:${MQTT_PORT:-1883} unreachable (${probe_out:-connection failed})"
+    fi
   fi
 }
 
@@ -9569,6 +11105,7 @@ doctor_self() {
   _doctor_check_outputs_and_mapping
   _doctor_check_playlist
   _doctor_check_remote_config
+  _doctor_check_mqtt
   _doctor_check_frigate
   _doctor_check_chrome_birdseye_strategy
   _doctor_check_vlc_rtsp_streams
@@ -9620,6 +11157,7 @@ Config (/etc/kiosk-monitor/kiosk-monitor.conf):
   URL_ROTATE_INTERVAL_2 seconds between slides (0 = disabled)
   OUTPUT2    output name e.g. HDMI-A-2         (instance 2)
   REMOTE_CONFIG_URL HTTPS pull config overlay  (optional; supports {hostname})
+  MQTT_HOST  MQTT broker for HA auto-discovery (optional; blank = disabled)
 
 Run as root for install/update/remove/reconfig. Runtime service runs as
 the detected desktop user. Primary-target prereqs on Raspberry Pi OS
@@ -9751,6 +11289,15 @@ fi
 #     we're waiting for the compositor used to kill bash outright. ---
 handle_reload_signal() {
   RELOAD_REQUESTED=true
+  if [ -n "${_SLEEP_PID:-}" ]; then
+    kill "$_SLEEP_PID" 2>/dev/null || true
+  fi
+}
+handle_mqtt_wake_signal() {
+  _MQTT_WAKE=1
+  if [ -n "${_SLEEP_PID:-}" ]; then
+    kill "$_SLEEP_PID" 2>/dev/null || true
+  fi
 }
 stop_all_instances() {
   [ "$INSTANCES_STOPPED" = "true" ] && return 0
@@ -9766,12 +11313,17 @@ stop_all_instances() {
 handle_shutdown_signal() {
   [ "$SHUTDOWN_REQUESTED" = "true" ] && return
   SHUTDOWN_REQUESTED=true
+  if [ -n "${_SLEEP_PID:-}" ]; then
+    kill "$_SLEEP_PID" 2>/dev/null || true
+  fi
   log "Termination signal received — shutting down kiosk-monitor."
+  _stop_mqtt_bridge 2>/dev/null || true
   stop_all_instances
   exit 0
 }
 trap handle_shutdown_signal INT TERM
 trap handle_reload_signal HUP
+trap handle_mqtt_wake_signal USR1
 
 # --- wait for labwc + wayland socket (desktop open) ---
 wait_for_gui_session
@@ -9872,6 +11424,7 @@ reload_instances() {
     log "Reload aborted: config invalid — keeping existing instances running."
     return 1
   fi
+  _stop_mqtt_bridge
   local id
   if [ "${#INSTANCES[@]}" -gt 0 ]; then
     for id in "${INSTANCES[@]}"; do stop_instance "$id"; done
@@ -9879,6 +11432,8 @@ reload_instances() {
   INSTANCE_MODE=(); INSTANCE_URL=(); INSTANCE_OUTPUT=()
   INSTANCE_URL_LIST=(); INSTANCE_ROTATE_INTERVAL=(); INSTANCE_ACTIVE_URL=()
   INSTANCE_PLAYLIST_IDX=(); INSTANCE_PLAYLIST_LEN=(); INSTANCE_NEXT_ROTATE=()
+  INSTANCE_NAV_RETURN_AT=(); INSTANCE_NAV_RETURN_URL=()
+  _DISPLAY_MANUAL_STATE=""; _DISPLAY_SCHED_PREV=""
   INSTANCE_FRIGATE_MATCHES=(); _FRIGATE_ORIGIN_CACHE=()
   INSTANCE_PID=(); INSTANCE_LAST_HASH=(); INSTANCE_STALL_COUNT=(); INSTANCE_FAIL_COUNT=()
   INSTANCE_HEALTHY_SINCE=(); INSTANCE_BACKOFF_UNTIL=()
@@ -9906,6 +11461,8 @@ reload_instances() {
 
   prepare_runtime_state "$remote_mode" || { log "Reload aborted: runtime state preparation failed."; return 1; }
   relaunch_all_instances
+  write_runtime_state || true
+  _start_mqtt_bridge || true
   log "Configuration reloaded."
 }
 
@@ -9917,6 +11474,14 @@ prepare_runtime_state || exit 1
 cleanup() {
   local status=$?
   trap - EXIT
+  if [ -n "${_SLEEP_PID:-}" ]; then
+    kill "$_SLEEP_PID" 2>/dev/null || true
+    _SLEEP_PID=""
+  fi
+  _stop_mqtt_bridge 2>/dev/null || true
+  if [ -n "${MQTT_CMD_FILE:-}" ]; then
+    rm -f "$MQTT_CMD_FILE" "${MQTT_CMD_FILE}.lock" 2>/dev/null || true
+  fi
   local _did
   for _did in "${INSTANCES[@]:-}"; do
     [ -n "$_did" ] || continue
@@ -9962,6 +11527,8 @@ fi
 # --- initial launch ---
 relaunch_all_instances
 write_runtime_state || true
+_start_mqtt_bridge || true
+[ -n "${MQTT_HOST:-}" ] && { write_runtime_state || true; }
 
 # --- main watchdog loop ---
 now=$(date +%s)
@@ -9988,6 +11555,13 @@ while true; do
   now=$(date +%s)
   state_dirty="no"
 
+  # Process any queued MQTT commands immediately (woken via SIGUSR1).
+  _MQTT_WAKE=0
+  _drain_mqtt_commands
+  [ "${_MQTT_DRAINED_COUNT:-0}" -gt 0 ] && state_dirty="yes"
+  _mqtt_check_nav_returns "$now"
+  [ "${_MQTT_NAV_RETURNED:-0}" -gt 0 ] && state_dirty="yes"
+
   # Periodic pull-based remote config sync (only reloads when effective config changes).
   if [ -n "${REMOTE_CONFIG_URL:-}" ] && [ "${REMOTE_CONFIG_INTERVAL:-0}" -gt 0 ] \
      && [ "$next_remote_due" -gt 0 ] && [ "$now" -ge "$next_remote_due" ]; then
@@ -10012,6 +11586,7 @@ while true; do
   # Per-instance Chrome playlist rotation (decoupled from HEALTH_INTERVAL).
   for id in "${INSTANCES[@]}"; do
     _instance_playlist_active "$id" || continue
+    [ "${INSTANCE_NAV_RETURN_AT[$id]:-0}" -gt 0 ] && continue
     [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ] && continue
     [ "${INSTANCE_PAUSED[$id]:-no}" = "yes" ] && continue
     [ "${INSTANCE_BACKOFF_UNTIL[$id]:-0}" -gt 0 ] && continue
@@ -10025,6 +11600,12 @@ while true; do
   if [ "$now" -ge "$next_health_due" ]; then
   next_health_due=$((now + HEALTH_INTERVAL))
   state_dirty="yes"
+  if [ -n "${MQTT_HOST:-}" ]; then
+    if [ -z "${MQTT_BRIDGE_PID:-}" ] || ! kill -0 "$MQTT_BRIDGE_PID" 2>/dev/null; then
+      log "MQTT bridge not running — restarting"
+      _start_mqtt_bridge || true
+    fi
+  fi
   rotate_log_if_needed
   for _lid in "${INSTANCES[@]}"; do
     if [ "${INSTANCE_MODE[$_lid]:-}" = "vlc" ]; then
@@ -10059,12 +11640,13 @@ while true; do
   if [ "$_any_vlc" = true ] && wayland_placement_verify_enabled; then
     refresh_actual_placements || true
   fi
+  _display_schedule_boundary_check
   for id in "${INSTANCES[@]}"; do
     pid="${INSTANCE_PID[$id]:-}"
 
-    # -1. Scheduled display blanking / wake (DISPLAY_OFF_AT / DISPLAY_ON_AT).
+    # -1. Display blanking / wake (manual MQTT override + DISPLAY_OFF_AT/DISPLAY_ON_AT schedule).
     #     While blanked, suppress output-miss, no-window, and freeze restarts.
-    if [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ]; then
+    if [ -z "${_DISPLAY_MANUAL_STATE:-}" ] && [ -n "${DISPLAY_OFF_AT:-}" ] && [ -n "${DISPLAY_ON_AT:-}" ]; then
       if _is_in_display_off_window "$DISPLAY_OFF_AT" "$DISPLAY_ON_AT"; then
         if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" != "yes" ]; then
           if _set_display_power "$id" off; then
@@ -10074,12 +11656,6 @@ while true; do
             debug_instance "$id" "display blanking command unavailable/failed for schedule (${DISPLAY_OFF_AT}-${DISPLAY_ON_AT})"
           fi
         fi
-        if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ]; then
-          INSTANCE_OUTPUT_MISS[$id]=0
-          INSTANCE_STALL_COUNT[$id]=0
-          INSTANCE_NO_WINDOW_COUNT[$id]=0
-          continue
-        fi
       elif [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ]; then
         _set_display_power "$id" on || true
         INSTANCE_DISPLAY_OFF[$id]="no"
@@ -10088,6 +11664,12 @@ while true; do
         INSTANCE_FIRST_FRAME_SEEN[$id]="no"
         log_instance "$id" "display restored by schedule (${DISPLAY_OFF_AT}-${DISPLAY_ON_AT})"
       fi
+    fi
+    if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ]; then
+      INSTANCE_OUTPUT_MISS[$id]=0
+      INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_NO_WINDOW_COUNT[$id]=0
+      continue
     fi
 
     # 0. HDMI hotplug: pause when the instance's requested output is gone;
@@ -10337,15 +11919,20 @@ while true; do
   if [ -n "${NOTIFY_SOCKET:-}" ] && command -v systemd-notify >/dev/null 2>&1; then
     systemd-notify WATCHDOG=1 2>/dev/null || true
   fi
-  # Decouple sleep to the earliest due timer (health, playlist rotation, remote sync)
-  # so rotations fire on schedule without accelerating grim/ffprobe health checks.
+  # Decouple sleep to the earliest due timer (health, playlist rotation, MQTT auto-return, remote sync)
+  # so rotations and timed popups fire on schedule without accelerating grim/ffprobe health checks.
   now=$(date +%s)
   next_wake=$next_health_due
   for _wid in "${INSTANCES[@]}"; do
     if _instance_playlist_active "$_wid" \
+       && [ "${INSTANCE_NAV_RETURN_AT[$_wid]:-0}" -eq 0 ] \
        && [ "${INSTANCE_NEXT_ROTATE[$_wid]:-0}" -gt 0 ] \
        && [ "${INSTANCE_NEXT_ROTATE[$_wid]}" -lt "$next_wake" ]; then
       next_wake="${INSTANCE_NEXT_ROTATE[$_wid]}"
+    fi
+    if [ "${INSTANCE_NAV_RETURN_AT[$_wid]:-0}" -gt 0 ] \
+       && [ "${INSTANCE_NAV_RETURN_AT[$_wid]}" -lt "$next_wake" ]; then
+      next_wake="${INSTANCE_NAV_RETURN_AT[$_wid]}"
     fi
   done
   if [ "$next_remote_due" -gt 0 ] && [ "$next_remote_due" -lt "$next_wake" ]; then
@@ -10354,7 +11941,12 @@ while true; do
   sleep_s=$((next_wake - now))
   [ "$sleep_s" -lt 1 ] && sleep_s=1
   [ "$sleep_s" -gt "$HEALTH_INTERVAL" ] && sleep_s=$HEALTH_INTERVAL
-  # SIGHUP delivered during sleep makes sleep exit non-zero; swallow it so
-  # `set -e` doesn't treat the interrupted wait as a hard error.
-  sleep "$sleep_s" || true
+  # Interruptible background sleep so SIGUSR1 (MQTT commands) and SIGHUP wake
+  # the watchdog loop immediately instead of waiting out the full sleep.
+  if [ "${_MQTT_WAKE:-0}" -eq 0 ] && [ "$RELOAD_REQUESTED" != "true" ] && [ "$SHUTDOWN_REQUESTED" != "true" ]; then
+    sleep "$sleep_s" 200>&- &
+    _SLEEP_PID=$!
+    wait "$_SLEEP_PID" 2>/dev/null || true
+    _SLEEP_PID=""
+  fi
 done

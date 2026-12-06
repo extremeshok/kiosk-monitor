@@ -1,0 +1,523 @@
+.TH KIOSK-MONITOR 1 "2026-12-06" "kiosk-monitor" "User Commands"
+.SH NAME
+kiosk-monitor \- Chromium/VLC dual-display kiosk watchdog for Raspberry Pi
+.SH SYNOPSIS
+.B kiosk-monitor
+.RI [ \-\-config
+.IR PATH ]
+.br
+.B kiosk-monitor
+.B \-\-install
+.RI [ OPTIONS ]
+.br
+.B kiosk-monitor
+.B \-\-configure
+.br
+.B kiosk-monitor
+.B \-\-run
+.RB [ \-\-debug ]
+.br
+.B kiosk-monitor
+.B \-\-status
+.RB [ \-\-json ]
+.br
+.B kiosk-monitor
+.B \-\-doctor
+.br
+.B kiosk-monitor
+.B \-\-discover-streams
+.I URL
+.RI [ OPTIONS ]
+.br
+.B kiosk-monitor
+.B \-\-logs
+.RI [ OPTIONS ]
+.br
+.B kiosk-monitor
+.B \-\-update
+.RI [ OPTIONS ]
+.br
+.B kiosk-monitor
+.B \-\-reconfig
+|
+.B \-\-reconfigure
+.br
+.B kiosk-monitor
+.B \-\-remove
+.RB [ \-\-purge ]
+.br
+.B kiosk-monitor
+.B \-\-help
+|
+.B \-h
+|
+.B \-\-version
+.SH DESCRIPTION
+.B kiosk-monitor
+is a self-contained Bash watchdog and interactive configuration tool for
+turning stock Raspberry Pi OS trixie (Debian 13) 64-bit Desktop into an
+unattended single- or dual-HDMI kiosk.
+.PP
+It supervises Chromium fullscreen browser instances and/or hardware-decoded
+VLC fullscreen video streams independently across one or two outputs on
+Wayland
+.RB ( labwc )
+with X11 fallback retained.
+Each output is monitored separately for process exits, HTTP/RTSP source
+reachability, per-output pixel freezes
+.RB ( grim
+on Wayland;
+.BR import / maim / xwd
+on X11), Wayland window-to-output placement, and process-tree RAM limits so a
+fault on one display restarts only the affected display.
+.PP
+Additional capabilities include zero-flicker multi-URL playlist rotation over
+loopback Chrome DevTools Protocol
+.RB ( URL_LIST ),
+safe pull-based remote fleet configuration overlays
+.RB ( REMOTE_CONFIG_URL ),
+Home Assistant MQTT Auto-Discovery and remote control
+.RB ( MQTT_HOST ),
+scheduled daily recycles and overnight display blanking
+.RB ( wlopm
+/ DPMS), Frigate NVR Birdseye helpers (automatic JSMpeg MSE-freeze bypass,
+theming, frameless walls, and authenticated HTTPS), and multi-NVR stream
+discovery.
+.PP
+When invoked from an interactive terminal with no arguments,
+.B kiosk-monitor
+launches the
+.BR whiptail (1)
+configuration TUI.
+Non-interactive callers (such as
+.BR systemd (1)
+or cron) must pass an explicit subcommand such as
+.BR \-\-run .
+.SH GLOBAL OPTIONS
+The following options are accepted before or after any subcommand:
+.TP
+.BI \-\-config " PATH" "\fR, \fP\-\-config=" PATH
+Use
+.I PATH
+instead of
+.IR /etc/kiosk-monitor/kiosk-monitor.conf .
+Can also be overridden via the
+.B CONFIG_FILE
+environment variable.
+.TP
+.B \-\-debug
+Enable verbose debug tracing when running
+.BR \-\-run .
+.SH SUBCOMMANDS
+.TP
+.B \-\-install \fR[\fIOPTIONS\fR]
+Install or refresh
+.IR /usr/local/bin/kiosk-monitor ,
+bash completion, the sample configuration,
+.IR /etc/kiosk-monitor/kiosk-monitor.conf ,
+and the
+.IR kiosk-monitor.service
+systemd unit, then enable (and by default start) the service.
+Requires root privileges.
+.RS
+.TP
+.BI \-\-url " URL"
+Target web URL or media stream for display 1.
+.TP
+.BI \-\-mode " chrome\fR|\fPvlc"
+Player mode for display 1 (legacy alias:
+.BR \-\-browser ).
+.TP
+.BI \-\-output " NAME"
+Connector name for display 1 (for example,
+.BR HDMI-A-1 ).
+.TP
+.BI \-\-url2 " URL"
+Target web URL or media stream for display 2.
+.TP
+.BI \-\-mode2 " chrome\fR|\fPvlc"
+Player mode for display 2.
+.TP
+.BI \-\-output2 " NAME"
+Connector name for display 2 (for example,
+.BR HDMI-A-2 ).
+.TP
+.BI \-\-gui-user " USER" "\fR, \fP\-\-user " USER
+Desktop user whose graphical session hosts the kiosk windows.
+Auto-detected if omitted.
+.TP
+.B \-\-no-start
+Enable the systemd unit without starting it immediately.
+.TP
+.B \-\-no-interactive
+Suppress interactive prompts (for scripts and
+.BR cloud-init ).
+.TP
+.B \-\-skip-apt
+Skip checking and installing optional helper packages via
+.BR apt-get (8).
+.TP
+.BI \-\-base-url " URL"
+Override the upstream download base URL used during piped installs.
+.TP
+.B \-\-chrome-via-jsmpeg\fR, \fB\-\-no-chrome-via-jsmpeg\fR, \fB\-\-auto-chrome-via-jsmpeg
+Set
+.B CHROME_VIA_JSMPEG
+to
+.BR true ,
+.BR false ,
+or
+.B auto
+for Frigate Birdseye MSE-freeze mitigation.
+.RE
+.TP
+.B \-\-configure
+Open the interactive
+.BR whiptail (1)
+TUI for managing quick-start presets, display instances, playlists, Frigate
+options, remote fleet config sync, schedules, diagnostics, and the systemd
+service.
+Equivalent to running
+.B kiosk-monitor
+with no arguments on a terminal.
+.TP
+.B \-\-run \fR[\fB\-\-debug\fR]
+Run the foreground kiosk watchdog loop.
+Intended to be executed by
+.IR kiosk-monitor.service
+as the desktop user.
+.TP
+.B \-\-status \fR[\fB\-\-json\fR]
+Display configured instances, live runtime health verdicts from
+.IR /dev/shm/kiosk-monitor.state ,
+process RSS memory, active playlist slide, remote config sync status, and
+systemd service state.
+Pass
+.B \-\-json
+for machine-readable JSON output suitable for Home Assistant or monitoring
+scripts.
+Credentials and query tokens in URLs are redacted.
+.TP
+.B \-\-doctor
+Run a read-only diagnostic audit covering configuration syntax and values,
+required binaries, Chromium/VLC availability, desktop session and outputs,
+.B labwc
+.I rc.xml
+integrity, playlist intervals, remote config reachability and auth-file
+permissions, Frigate API/auth/strategy checks, and VLC RTSP stream probing.
+Exits 0 when zero errors are found and non-zero otherwise.
+.TP
+.B \-\-discover-streams \fIURL\fR \fR[\fIOPTIONS\fR]
+Probe a Frigate, standalone go2rtc, MediaMTX, Viseron, or UniFi Protect server
+at
+.I URL
+and print ready-to-use Chromium WebUI and VLC RTSP stream URLs.
+.RS
+.TP
+.BI \-\-rtsp-port " N"
+Override the advertised RTSP port (for example, 8554).
+.TP
+.BI \-\-user " USER" "\fR, \fP\-\-password " PASS
+Credentials for authenticated NVR endpoints (such as Frigate port 8971).
+.TP
+.BI \-\-api-key " KEY"
+Integration API key (for UniFi Protect).
+.TP
+.BI \-\-api-key-file " PATH"
+Read the Integration API key from a file so it does not appear in process
+listings.
+.TP
+.B \-\-insecure\fR, \fB\-k
+Skip TLS certificate verification when probing self-signed HTTPS endpoints.
+.RE
+.TP
+.B \-\-logs \fR[\fIOPTIONS\fR]
+Stream or inspect service logs from
+.BR journalctl (1).
+.RS
+.TP
+.B \-\-follow\fR, \fB\-f
+Follow live log output (default).
+.TP
+.B \-\-no-follow\fR, \fB\-n
+Print recent entries and exit.
+.TP
+.BI \-\-lines " N\fR|\fPall"
+Number of recent log lines to show (default: 200).
+.TP
+.B \-\-all
+Show all available journal lines for the service.
+.RE
+.TP
+.B \-\-update \fR[\fIOPTIONS\fR]
+Check for or install a newer release of
+.B kiosk-monitor
+and regenerate the systemd service unit.
+Requires root privileges.
+.RS
+.TP
+.B \-\-check
+Compare installed and remote versions without making changes.
+.TP
+.B \-\-local
+Reinstall from the currently executed script path instead of downloading.
+.TP
+.B \-\-force
+Reinstall even when the remote version matches the installed version.
+.TP
+.B \-\-no-restart
+Do not restart
+.I kiosk-monitor.service
+after updating.
+.TP
+.B \-\-skip-apt
+Skip checking optional apt packages.
+.TP
+.BI \-\-base-url " URL"
+Override the remote download base URL.
+.TP
+.BI \-\-gui-user " USER" "\fR, \fP\-\-user " USER "\fR, \fP\-\-mode " chrome\fR|\fPvlc
+Update the desktop user or primary mode during upgrade.
+.RE
+.TP
+.B \-\-reconfig\fR, \fB\-\-reconfigure
+Rewrite
+.I /etc/kiosk-monitor/kiosk-monitor.conf
+with every supported option populated while preserving current effective
+values.
+Requires root privileges.
+.TP
+.B \-\-remove \fR[\fB\-\-purge\fR]
+Stop and disable
+.IR kiosk-monitor.service ,
+and remove the service unit,
+.IR /usr/local/bin/kiosk-monitor ,
+and
+.IR /etc/bash_completion.d/kiosk-monitor .
+Pass
+.B \-\-purge
+to also remove
+.IR /etc/kiosk-monitor .
+Requires root privileges.
+.TP
+.B \-\-help\fR, \fB\-h
+Print usage summary and exit.
+.TP
+.B \-\-version
+Print the installed script version and exit.
+.SH CONFIGURATION
+Runtime settings are read from
+.I /etc/kiosk-monitor/kiosk-monitor.conf
+(shell-quoted
+.IB KEY = VALUE
+pairs; see
+.I /etc/kiosk-monitor/kiosk-monitor.conf.sample
+for the complete reference).
+Key variables include:
+.TP
+.B MODE\fR, \fBURL\fR, \fBOUTPUT
+Primary display mode
+.RB ( chrome
+or
+.BR vlc ),
+target URL/stream, and optional output name (for example,
+.BR HDMI-A-1 ).
+.TP
+.B MODE2\fR, \fBURL2\fR, \fBOUTPUT2
+Optional second display configuration (for example,
+.BR HDMI-A-2 ).
+.TP
+.B FORCE_RESOLUTION\fR, \fBFORCE_ROTATION\fR, \fBFORCE_RESOLUTION_2\fR, \fBFORCE_ROTATION_2
+Optional per-output mode
+.RI ( WxH
+or
+.IR WxH@RATE )
+and rotation
+.RB ( normal ", " 90 ", " 180 ", " 270 ", " flipped* ).
+.TP
+.B URL_LIST\fR, \fBURL_ROTATE_INTERVAL\fR, \fBURL_LIST_2\fR, \fBURL_ROTATE_INTERVAL_2
+Pipe-delimited
+.RB ( | )
+Chromium playlist URLs and slide interval in seconds (0 disables rotation).
+Navigates in-place over loopback CDP without browser restarts.
+.TP
+.B CHROME_SCALE\fR, \fBIGNORE_TLS_ERRORS\fR, \fBCHROME_VIA_JSMPEG\fR, \fBFRIGATE_HIDE_CHROME\fR, \fBFRIGATE_CREDENTIALS_FILE
+Chromium UI scaling, self-signed certificate handling, Frigate Birdseye
+JSMpeg shim
+.RB ( auto | true | false ),
+frameless Frigate CSS mode, and credentials file path for authenticated
+Frigate HTTPS (:8971).
+.TP
+.B VLC_LOOP\fR, \fBVLC_NO_AUDIO\fR, \fBVLC_RTSP_HARDENING\fR, \fBVLC_NETWORK_CACHING\fR, \fBHEALTH_RTSP
+VLC loop, audio mute, live RTSP clock/TCP hardening
+.RB ( auto | true | false ),
+jitter buffer (ms), and
+.BR ffprobe (1)
+stream health probing.
+.TP
+.B HEALTH_INTERVAL\fR, \fBSTALL_RETRIES\fR, \fBVLC_STALL_RETRIES\fR, \fBHEALTH_RETRIES\fR, \fBSCREEN_DELAY
+Watchdog poll cadence and freeze/health restart thresholds.
+Set
+.B STALL_RETRIES=0
+for static signage that does not animate within
+.IR HEALTH_INTERVAL " * " STALL_RETRIES .
+.TP
+.B INSTANCE_MAX_MEM_MB\fR, \fBRESTART_SCHEDULE\fR, \fBDISPLAY_OFF_AT\fR, \fBDISPLAY_ON_AT\fR, \fBSERVICE_MEMORY_MAX
+Per-instance RSS leak guard (MiB), daily 24-hour recycle time
+.RI ( HH:MM ),
+scheduled display blank/wake times, and optional systemd
+.B MemoryMax=
+limit.
+.TP
+.B REMOTE_CONFIG_URL\fR, \fBREMOTE_CONFIG_INTERVAL\fR, \fBREMOTE_CONFIG_AUTH_FILE\fR, \fBREMOTE_CONFIG_SHA256\fR, \fBREMOTE_CONFIG_ALLOW_INSECURE_HTTP
+Pull-based remote fleet config overlay (supports
+.B {hostname}
+expansion, ETag/Last-Modified conditional polling, offline cache fallback, and
+a strict 39-key allowlist that never shell-sources remote payloads).
+.TP
+.B MQTT_HOST\fR, \fBMQTT_PORT\fR, \fBMQTT_TLS\fR, \fBMQTT_USER\fR, \fBMQTT_PASSWORD_FILE\fR, \fBMQTT_ALLOW_COMMANDS\fR, \fBMQTT_ALLOW_NAVIGATE\fR, \fBMQTT_NAVIGATE_ALLOWED_HOSTS
+Optional local-only Home Assistant MQTT Auto-Discovery and remote control
+bridge (pure Python 3 stdlib; disabled when
+.B MQTT_HOST
+is blank; all 13
+.B MQTT_*
+keys are hard-denied in remote config overlays).
+Exposes per-display status and memory sensors, a display power switch
+.RB ( wlopm
+/ DPMS), restart and next-slide buttons, and timed
+.B cmd/navigate
+popups over loopback CDP.
+.SH FILES
+.TP
+.I /usr/local/bin/kiosk-monitor
+Installed watchdog and CLI executable.
+.TP
+.I /etc/kiosk-monitor/kiosk-monitor.conf
+Active system configuration file (root-owned; preserved across package
+upgrades and removals until purged).
+.TP
+.I /etc/kiosk-monitor/kiosk-monitor.conf.sample
+Annotated reference configuration shipped with the package.
+.TP
+.I /etc/systemd/system/kiosk-monitor.service
+Generated systemd unit file running
+.B kiosk-monitor \-\-run
+as the desktop user.
+.TP
+.I /etc/bash_completion.d/kiosk-monitor
+Bash tab-completion definitions.
+.TP
+.I /dev/shm/kiosk-monitor.state
+Live runtime watchdog state snapshot in tmpfs consumed by
+.BR \-\-status .
+.TP
+.I /dev/shm/kiosk.log
+Copy-truncated runtime watchdog log in tmpfs.
+.TP
+.I /var/lock/kiosk-monitor.lock
+Single-instance
+.BR flock (1)
+lock file.
+.TP
+.I ~/.local/share/kiosk-monitor/
+Per-instance isolated Chromium profiles and cached remote fleet configuration
+.RI ( remote-config.cache ).
+.SH SIGNALS
+The following signals are handled by the running watchdog
+.RB ( \-\-run ):
+.TP
+.B SIGHUP
+Re-validates
+.I /etc/kiosk-monitor/kiosk-monitor.conf
+(and triggers an on-demand fetch of
+.B REMOTE_CONFIG_URL
+if configured) inside a subshell before reloading displays.
+If validation fails, existing Chromium/VLC instances continue running
+uninterrupted.
+Standard trigger:
+.BR "sudo systemctl reload kiosk-monitor" .
+.TP
+.B SIGUSR1
+Interrupts the watchdog sleep immediately to drain queued MQTT commands
+(display power toggles, per-display restarts, playlist advances, and timed
+loopback CDP navigation) with sub-second latency.
+.TP
+.B SIGTERM\fR, \fBSIGINT
+Stops all supervised Chromium and VLC instances cleanly and exits with status
+0.
+.SH EXIT STATUS
+.TP
+.B 0
+Command completed successfully (for
+.BR \-\-doctor ,
+zero errors detected; warnings alone still exit 0).
+.TP
+.B 1
+General runtime, configuration, permission, or
+.B \-\-doctor
+audit failure.
+.TP
+.B 2
+Invalid command-line option supplied to
+.B \-\-status
+or
+.BR \-\-discover-streams .
+.SH EXAMPLES
+Install and start a Frigate NVR Birdseye kiosk on HDMI 1:
+.PP
+.nf
+.RS
+sudo kiosk-monitor \-\-install \-\-mode chrome \e
+    \-\-url "http://frigate.local:5000/#birdseye"
+.RE
+.fi
+.PP
+Configure dual-display Chromium dashboard + VLC RTSP stream:
+.PP
+.nf
+.RS
+sudo kiosk-monitor \-\-install \e
+    \-\-mode chrome \-\-url "http://frigate.local:5000/#birdseye" \-\-output HDMI-A-1 \e
+    \-\-mode2 vlc   \-\-url2 "rtsp://frigate.local:8554/front_door" \-\-output2 HDMI-A-2
+.RE
+.fi
+.PP
+Discover WebUI views and RTSP streams from a Frigate or UniFi Protect server:
+.PP
+.nf
+.RS
+kiosk-monitor \-\-discover-streams http://frigate.local:5000
+kiosk-monitor \-\-discover-streams https://unifi.local \e
+    \-\-api-key-file /etc/kiosk-monitor/protect.key \-\-insecure
+.RE
+.fi
+.PP
+Inspect live kiosk health in JSON format or run full environment diagnostics:
+.PP
+.nf
+.RS
+kiosk-monitor \-\-status \-\-json
+sudo kiosk-monitor \-\-doctor
+.RE
+.fi
+.PP
+Validate and live-reload configuration changes without restarting systemd:
+.PP
+.nf
+.RS
+sudo systemctl reload kiosk-monitor
+.RE
+.fi
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR whiptail (1),
+.BR wlr-randr (1),
+.BR grim (1),
+.BR chromium (1),
+.BR vlc (1)
+.PP
+Project documentation:
+.I https://extremeshok.github.io/kiosk-monitor/
+.SH AUTHOR
+Adrian Jon Kriel <admin@extremeshok.com> and kiosk-monitor contributors.
