@@ -16,8 +16,9 @@ StartLimitBurst=0
 
 [Service]
 Type=simple
-User=%i
-Environment=GUI_USER=%i
+# Replace <desktop-user> and /run/user/1000 with your desktop user and UID.
+User=<desktop-user>
+Environment=GUI_USER=<desktop-user>
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=WAYLAND_DISPLAY=wayland-0
 EnvironmentFile=-/etc/kiosk-monitor/kiosk-monitor.conf

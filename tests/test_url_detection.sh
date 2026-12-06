@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Tests for URL-classification helpers: is_frigate_birdseye_url and
-# _url_looks_like_media_for_vlc. Both are pure-function tests — no
-# external state required.
+# Tests for URL-classification and pattern-derivation helpers:
+#   - is_frigate_birdseye_url
+#   - is_frigate_url
+#   - derive_match_pattern
+#   - _url_looks_like_media_for_vlc
 
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_functions is_frigate_birdseye_url _url_looks_like_media_for_vlc
+load_functions is_frigate_birdseye_url is_frigate_url derive_match_pattern _url_looks_like_media_for_vlc
 
 # ---- is_frigate_birdseye_url ------------------------------------------
 
@@ -41,6 +43,64 @@ assert_succeeds "hash birdseye qs" is_frigate_birdseye_url "http://192.168.3.92:
 
 test_case "is_frigate_birdseye_url: #birdwatch (not Birdseye)"
 assert_fails "hash birdwatch" is_frigate_birdseye_url "http://192.168.3.92:30059/#birdwatch"
+
+test_case "is_frigate_birdseye_url: /?group=Birdseye camera group"
+assert_succeeds "group=Birdseye" is_frigate_birdseye_url "http://frigate.local:5000/?group=Birdseye"
+
+test_case "is_frigate_birdseye_url: /?group=birdseye&foo=1"
+assert_succeeds "group=birdseye with extra param" is_frigate_birdseye_url "http://frigate.local:5000/?group=birdseye&foo=1"
+
+test_case "is_frigate_birdseye_url: /?foo=1&group=Birdseye#top"
+assert_succeeds "amp group=Birdseye" is_frigate_birdseye_url "http://frigate.local:5000/?foo=1&group=Birdseye#top"
+
+test_case "is_frigate_birdseye_url: /?group=Entrance is NOT Birdseye"
+assert_fails "other camera group" is_frigate_birdseye_url "http://frigate.local:5000/?group=Entrance"
+
+# ---- is_frigate_url ---------------------------------------------------
+
+test_case "is_frigate_url: matches /#birdseye on arbitrary host/port"
+assert_succeeds "birdseye route" is_frigate_url "http://192.168.3.92:30059/#birdseye"
+
+test_case "is_frigate_url: matches /?group=Entrance camera group"
+assert_succeeds "camera group query" is_frigate_url "http://192.168.3.92:30059/?group=Entrance"
+
+test_case "is_frigate_url: matches hostname containing frigate"
+assert_succeeds "frigate hostname" is_frigate_url "http://my-frigate.lan:30059/"
+
+test_case "is_frigate_url: matches default Frigate port :5000"
+assert_succeeds "port 5000" is_frigate_url "http://192.168.1.50:5000/"
+
+test_case "is_frigate_url: matches authenticated Frigate HTTPS port :8971"
+assert_succeeds "port 8971" is_frigate_url "https://192.168.1.50:8971/"
+
+test_case "is_frigate_url: rejects non-Frigate HTTP dashboard"
+assert_fails "grafana" is_frigate_url "http://grafana.local:3000/d/abc"
+
+test_case "is_frigate_url: rejects RTSP URL even with frigate hostname"
+assert_fails "rtsp scheme" is_frigate_url "rtsp://frigate.local:8554/birdseye"
+
+test_case "is_frigate_url: rejects empty string"
+assert_fails "empty" is_frigate_url ""
+
+# ---- derive_match_pattern ---------------------------------------------
+
+test_case "derive_match_pattern: strips path and #fragment"
+assert_eq "http://frigate.local:5000/*" "$(derive_match_pattern "http://frigate.local:5000/#birdseye")"
+
+test_case "derive_match_pattern: strips ?query when no slash precedes ?"
+assert_eq "http://frigate.local:5000/*" "$(derive_match_pattern "http://frigate.local:5000?group=Birdseye")"
+
+test_case "derive_match_pattern: strips #fragment when no slash precedes #"
+assert_eq "http://frigate.local:5000/*" "$(derive_match_pattern "http://frigate.local:5000#birdseye")"
+
+test_case "derive_match_pattern: strips user:pass@ credentials (including @ in password)"
+assert_eq "https://frigate.local:8971/*" "$(derive_match_pattern "https://viewer:s3cr@t@frigate.local:8971/#birdseye")"
+
+test_case "derive_match_pattern: defaults missing scheme to http://"
+assert_eq "http://frigate.local:5000/*" "$(derive_match_pattern "frigate.local:5000/#birdseye")"
+
+test_case "derive_match_pattern: empty input falls back to http://*/*"
+assert_eq "http://*/*" "$(derive_match_pattern "")"
 
 # ---- _url_looks_like_media_for_vlc ------------------------------------
 

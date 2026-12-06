@@ -4,7 +4,7 @@
 # Two execution modes are supported by the test files that source this:
 #
 #   1. Pure-function tests: extract one or more functions from
-#      kiosk-monitor.sh by name (via sed) and source them in the test
+#      kiosk-monitor.sh by name (via awk) and source them in the test
 #      shell. The script's main flow never runs, so we can call
 #      individual helpers in isolation. Use load_function for this.
 #
@@ -93,9 +93,13 @@ run_kiosk() {
   stdout_file=$(mktemp); stderr_file=$(mktemp)
   set +e
   bash "$SCRIPT" "$@" >"$stdout_file" 2>"$stderr_file"
+  # shellcheck disable=SC2034 # consumed by sourcing test files
   LAST_RC=$?
   set -e
-  LAST_STDOUT=$(cat "$stdout_file"); LAST_STDERR=$(cat "$stderr_file")
+  # shellcheck disable=SC2034 # consumed by sourcing test files
+  LAST_STDOUT=$(cat "$stdout_file")
+  # shellcheck disable=SC2034 # consumed by sourcing test files
+  LAST_STDERR=$(cat "$stderr_file")
   rm -f "$stdout_file" "$stderr_file"
   return 0
 }

@@ -17,8 +17,11 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 load_functions cursor_routing_enabled warp_cursor_to_output park_cursor wait_for_window_mapped
 
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A OUTPUT_GEOMETRY=( [HDMI-A-1]="0 0 3840 2160" [HDMI-A-2]="3840 0 1600 900" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_CLASS=( [1]="kiosk-monitor-vlc-1" [2]="kiosk-monitor-vlc-2" [3]="kiosk-monitor-chrome-3" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_MODE=( [1]="vlc" [2]="vlc" [3]="chrome" )
 SESSION_TYPE="wayland"
 WAYLAND_CURSOR_ROUTING="auto"
@@ -42,6 +45,7 @@ assert_succeeds "enabled" cursor_routing_enabled
 test_case "disabled off-wayland"
 SESSION_TYPE="x11"
 assert_fails "x11" cursor_routing_enabled
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 SESSION_TYPE="wayland"
 
 test_case "disabled when WAYLAND_CURSOR_ROUTING=false"
@@ -92,9 +96,11 @@ assert_eq "timeout 25 wlrctl toplevel waitfor app_id:kiosk-monitor-chrome-3" "$(
 test_case "wait honors WAYLAND_MAP_TIMEOUT"
 WAYLAND_MAP_TIMEOUT="40"; reset; wait_for_window_mapped 1
 assert_eq "timeout 40 wlrctl toplevel waitfor title:kiosk-monitor-vlc-1" "$(last_call)"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 WAYLAND_MAP_TIMEOUT="25"
 
 test_case "wait is a no-op when routing disabled"
 WAYLAND_CURSOR_ROUTING="false"; reset; wait_for_window_mapped 2
 assert_eq "0" "${#AS_GUI_CALLS[@]}"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 WAYLAND_CURSOR_ROUTING="auto"

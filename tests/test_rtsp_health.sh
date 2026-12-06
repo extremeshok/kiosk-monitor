@@ -1,39 +1,47 @@
 #!/usr/bin/env bash
-# Tests for the 6.14.0 VLC RTSP health path. Before it, health checking for
-# vlc instances was an unconditional pass ("rely on process liveness and
-# frame-freeze") — but VLC --loop never exits on a dead stream and maps no
-# window, so a source that died at the server sat undetected for hours with
-# the desktop on screen. These tests pin the new behaviour:
+# Tests for the VLC RTSP health path:
 #
 #  - vlc_rtsp_health_enabled gating (HEALTH_RTSP switch, ffprobe presence)
+#  - probe_rtsp_url requires both rc=0 AND "video" stream metadata on stdout
+#    (rejects audio-only or empty stdout when ffprobe exits 0)
 #  - health_check_instance: vlc+rtsp probes for real; vlc+http and other
 #    schemes keep the historic unconditional pass
-#  - wait_for_url_ready_instance: the startup gate actually probes rtsp now,
-#    returns as soon as the source answers, and gives up after the
-#    WAIT_FOR_RTSP_TIMEOUT cap instead of blocking the other instance's
-#    launch forever
+#  - wait_for_url_ready_instance: the startup gate probes rtsp, returns as
+#    soon as the source answers, and gives up after WAIT_FOR_RTSP_TIMEOUT
 #
-# ffprobe is faked with a PATH shim whose exit code follows the exported
-# MOCK_FFPROBE_RC; `timeout` is stubbed as a function so the probe runs the
-# shim directly (macOS dev machines don't ship coreutils timeout).
+# ffprobe is faked with a PATH shim whose exit code follows MOCK_FFPROBE_RC
+# and whose stdout (when rc=0) follows MOCK_FFPROBE_OUT (default: "video");
+# `timeout` is stubbed as a function so the probe runs the shim directly.
 
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 load_functions vlc_rtsp_health_enabled probe_rtsp_url health_check_instance wait_for_url_ready_instance
 
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_MODE=( [1]="vlc" [2]="vlc" [3]="chrome" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_URL=(
   [1]="rtsp://user:pass@203.0.113.7:8554/birdseye"
   [2]="http://203.0.113.7/stream.m3u8"
   [3]="http://203.0.113.7/ui"
 )
 HEALTH_RTSP="auto"
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 HEALTH_TOTAL_TIMEOUT=1
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 WAIT_FOR_URL_TIMEOUT=0
 WAIT_FOR_RTSP_TIMEOUT=2
 
 FAKEBIN=$(mktemp -d)
-printf '#!/usr/bin/env bash\nexit "${MOCK_FFPROBE_RC:-0}"\n' >"$FAKEBIN/ffprobe"
+cat >"$FAKEBIN/ffprobe" <<'SHIM'
+#!/usr/bin/env bash
+rc="${MOCK_FFPROBE_RC:-0}"
+if [ "$rc" -eq 0 ]; then
+  out="${MOCK_FFPROBE_OUT-video}"
+  [ -n "$out" ] && printf '%s\n' "$out"
+fi
+exit "$rc"
+SHIM
 chmod +x "$FAKEBIN/ffprobe"
 EMPTY_BIN=$(mktemp -d)
 REAL_PATH="$FAKEBIN:$PATH"
@@ -44,6 +52,7 @@ timeout() { shift; "$@"; }
 LOGGED=()
 log_instance() { LOGGED+=("$1: $2"); }
 export MOCK_FFPROBE_RC=0
+unset MOCK_FFPROBE_OUT
 
 # --- vlc_rtsp_health_enabled ---------------------------------------------
 test_case "enabled with HEALTH_RTSP=auto + ffprobe present"
@@ -65,9 +74,21 @@ assert_fails "no ffprobe" vlc_rtsp_health_enabled
 PATH="$REAL_PATH"
 
 # --- probe_rtsp_url -------------------------------------------------------
-test_case "probe passes when ffprobe delivers stream metadata"
+test_case "probe passes when ffprobe delivers video stream metadata"
 MOCK_FFPROBE_RC=0
+unset MOCK_FFPROBE_OUT
 assert_succeeds "stream up" probe_rtsp_url "rtsp://203.0.113.7/x"
+
+test_case "probe fails when ffprobe exits 0 with empty stdout (no video stream)"
+MOCK_FFPROBE_RC=0
+export MOCK_FFPROBE_OUT=""
+assert_fails "empty stdout" probe_rtsp_url "rtsp://203.0.113.7/x"
+
+test_case "probe fails when ffprobe exits 0 with audio-only stream"
+MOCK_FFPROBE_RC=0
+export MOCK_FFPROBE_OUT="audio"
+assert_fails "audio-only stream" probe_rtsp_url "rtsp://203.0.113.7/x"
+unset MOCK_FFPROBE_OUT
 
 test_case "probe fails when ffprobe cannot get a stream"
 MOCK_FFPROBE_RC=1
@@ -77,7 +98,14 @@ MOCK_FFPROBE_RC=0
 # --- health_check_instance ------------------------------------------------
 test_case "vlc+rtsp: healthy source passes"
 MOCK_FFPROBE_RC=0
+unset MOCK_FFPROBE_OUT
 assert_succeeds "rtsp up" health_check_instance 1
+
+test_case "vlc+rtsp: audio-only / empty-stdout rc=0 fails health check"
+MOCK_FFPROBE_RC=0
+export MOCK_FFPROBE_OUT=""
+assert_fails "rtsp no video" health_check_instance 1
+unset MOCK_FFPROBE_OUT
 
 test_case "vlc+rtsp: dead source fails the health check"
 MOCK_FFPROBE_RC=1
@@ -130,6 +158,7 @@ test_case "startup gate: rtsp probing disabled -> no gate (rc 0, instant)"
 HEALTH_RTSP="false"
 MOCK_FFPROBE_RC=1
 assert_succeeds "no gate when disabled" wait_for_url_ready_instance 1
+# shellcheck disable=SC2034 # reset global state
 HEALTH_RTSP="auto"
 
 test_case "startup gate: vlc+http never gates (rc 0, instant)"

@@ -5,7 +5,7 @@
 
 # ---- Instance 1 (primary display) ----------------------------------------
 MODE="chrome"                  # chrome or vlc
-URL="http://192.168.3.222:30059/?birdseye"
+URL="http://frigate.local:5000/#birdseye"
 OUTPUT=""                      # e.g. HDMI-A-1; leave blank to auto-pick primary
 FORCE_RESOLUTION=""            # e.g. "1920x1080" or "1920x1080@60"; blank = keep current
 FORCE_ROTATION=""              # normal | 90 | 180 | 270 | flipped | flipped-90 | flipped-180 | flipped-270
@@ -15,8 +15,8 @@ FORCE_ROTATION=""              # normal | 90 | 180 | 270 | flipped | flipped-90 
 # (Chromium on one HDMI + VLC RTSP on the other, both kiosk-fullscreen).
 # On Wayland fullscreen windows are placed by warping the pointer onto the
 # requested output before each launch (labwc placement policy "cursor", via
-# wlrctl). Labwc rules are still written for decoration/taskbar behavior and
-# as a backup for non-fullscreen windows. On X11 each instance is positioned
+# wlrctl). Labwc rules are still written for decoration/window-switcher behavior
+# and as a backup for non-fullscreen windows. On X11 each instance is positioned
 # after launch and reaffirmed on every health-check tick via wmctrl.
 MODE2=""                          # "chrome", "vlc", or blank to disable
 URL2=""                           # URL / stream for second display
@@ -31,39 +31,51 @@ GUI_USER=""
 
 # ---- Chromium-specific (MODE=chrome) -------------------------------------
 #CHROMIUM_BIN="/usr/bin/chromium"
+#CHROME_SCALE=""                  # positive number for --force-device-scale-factor (e.g. 1.25 for 4K TV)
+#CHROME_EXTRA_ARGS=""             # extra raw Chromium flags, appended LAST
+IGNORE_TLS_ERRORS=false           # true = pass --ignore-certificate-errors to Chromium and -k to curl (e.g. Frigate :8971 self-signed cert)
 DEVTOOLS_AUTO_OPEN=false
 #DEVTOOLS_REMOTE_PORT=9222
 
 # CHROME_VIA_JSMPEG controls whether the kiosk-monitor Chromium
 # extension injects its MAIN-world MSE-bypass shim into Frigate
 # Birdseye pages. The shim makes Frigate's React app pick its native
-# JSMpeg player (canvas) instead of MSE — sidesteps the Chromium 147
+# JSMpeg player (canvas) instead of MSE — sidesteps the Chromium
 # chunk-demuxer freeze documented in extremeshok/kiosk-monitor#1
 # without touching Frigate's server-side config (RTSP via go2rtc keeps
 # working for VLC/HomeKit).
-#   auto  — probe each Frigate target's /api/config at startup; if any
-#           reports birdseye.restream:true, enable the shim. (default,
-#           recommended)
+#   auto  — probe each Frigate target's /api/config at startup (and on
+#           first reachability after cold boot); if birdseye.restream:true,
+#           enable the shim. (default, recommended)
 #   true  — always enable the shim.
 #   false — never enable the shim (chrome uses Frigate's default
-#           player choice, MSE when restream:true → freeze risk).
+#           player choice, MSE when restream:true -> freeze risk).
 CHROME_VIA_JSMPEG=auto
 
 # ---- Frigate helper (applies to chrome instances pointed at Frigate) -----
-# Smart defaults: when the URL contains "?birdseye", these values are
-# auto-applied: FRIGATE_BIRDSEYE_AUTO_FILL=true, FRIGATE_DARK_MODE=Dark,
-# FRIGATE_THEME="High Contrast". Leave blank to accept the smart default,
-# set to "None" to explicitly opt out, or set to a specific value to pin.
+# Frigate 0.14-0.18+ WebUI URLs:
+#   Dedicated Birdseye : http://frigate.local:5000/#birdseye
+#   Camera group       : http://frigate.local:5000/?group=Entrance
+#   Single camera      : http://frigate.local:5000/#front_door
+#   Auth HTTPS (0.14+) : https://frigate.local:8971/#birdseye
+# Smart defaults: when the URL targets Birdseye (/#birdseye, /?group=birdseye,
+# or legacy /?birdseye), blank values auto-default to:
+# FRIGATE_BIRDSEYE_AUTO_FILL=true, FRIGATE_DARK_MODE=Dark, FRIGATE_THEME="High Contrast".
+# Set to "None" to explicitly opt out, or pin a specific value.
 FRIGATE_BIRDSEYE_AUTO_FILL=""     # "", "true", "false"
+FRIGATE_HIDE_CHROME=false         # true = frameless kiosk (hide Frigate sidebar, statusbar, and top bar)
 FRIGATE_BIRDSEYE_WIDTH=""         # pixels; blank = auto (output width minus FRIGATE_BIRDSEYE_MARGIN)
 FRIGATE_BIRDSEYE_HEIGHT=""        # pixels; blank = auto (output height minus FRIGATE_BIRDSEYE_MARGIN)
 FRIGATE_BIRDSEYE_MARGIN=80        # pixel margin subtracted on each axis when auto-sizing
-FRIGATE_DARK_MODE=""              # "", "None", "Light", "Dark"
+FRIGATE_DARK_MODE=""              # "", "None", "Light", "Dark", "System"
 FRIGATE_THEME=""                  # "", "None", "Default", "Blue", "Green", "Nord", "Red", "High Contrast"
 #FRIGATE_BIRDSEYE_MATCH_PATTERN="" # override match pattern (auto-derived from URL)
 #FRIGATE_BIRDSEYE_EXTENSION_DIR="" # custom extension dir (default: inside profile)
-#FRIGATE_THEME_STORAGE_KEY="frigate-ui-theme"           # override if your Frigate version uses a different key
-#FRIGATE_COLOR_STORAGE_KEY="frigate-ui-color-scheme"    # ditto
+#FRIGATE_THEME_STORAGE_KEY="frigate-ui-theme"  # Frigate JSON localStorage key: {"theme":...,"colorScheme":"theme-..."}
+# Optional authentication for Frigate port 8971 (used by auto-login, health/API probes, --discover-streams, --doctor):
+#FRIGATE_USER=""
+#FRIGATE_PASSWORD=""              # if set here, keep this file mode 0640 root:<GUI_USER> — or use FRIGATE_CREDENTIALS_FILE
+#FRIGATE_CREDENTIALS_FILE=""      # path to 0600 file containing FRIGATE_USER=... and FRIGATE_PASSWORD=...
 
 # ---- VLC-specific (MODE=vlc) --------------------------------------------
 #VLC_BIN="/usr/bin/vlc"
@@ -160,14 +172,19 @@ RESTART_WINDOW=600              # restart-rate window (seconds)
 MAX_RESTARTS=10                 # max restarts in window before 5-min backoff
 CLEAN_RESET=600                 # healthy run length that resets the restart log
 
-# ---- Prewarm (SD-card cold-start optimisation) --------------------------
-PREWARM_ENABLED=true
-PREWARM_PATHS=""
-PREWARM_MAX_FILES=512
-PREWARM_SLICE_SIZE=262144
+# ---- Memory guard, schedules & systemd limits ----------------------------
+INSTANCE_MAX_MEM_MB=0           # restart an instance if its process tree RSS >= N MiB (0 = disabled)
+RESTART_SCHEDULE=""             # 24h local HH:MM for clean daily recycle (e.g. "04:00"; blank = off)
+DISPLAY_OFF_AT=""               # 24h local HH:MM to blank output(s) via wlopm/DPMS (e.g. "22:00")
+DISPLAY_ON_AT=""                # 24h local HH:MM to wake output(s) (e.g. "07:00"; both required)
+SERVICE_MEMORY_MAX=""           # optional systemd MemoryMax= (e.g. "2G"; adds OOMPolicy=continue on install)
 
-# ---- Paths ---------------------------------------------------------------
+# ---- Logging & Paths -----------------------------------------------------
+DEBUG=false
+LOG_MAX_BYTES=2097152           # copy-truncate /dev/shm/kiosk.log (and VLC logs) above N bytes
+LOG_ROTATE_KEEP=1               # 0 disables the .1 backup copy
 LOCK_FILE="/var/lock/kiosk-monitor.lock"
+STATE_FILE="/dev/shm/kiosk-monitor.state"
 INSTALL_DIR="/usr/local/bin"
 SERVICE_PATH="/etc/systemd/system/kiosk-monitor.service"
 BASE_URL="https://raw.githubusercontent.com/extremeshok/kiosk-monitor/HEAD"

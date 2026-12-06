@@ -4,6 +4,187 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.15.0] — 2026-12-06
+
+### Added
+
+- **Frigate 0.14–0.18.x integration and authenticated HTTPS (`:8971`)**:
+  - Added `FRIGATE_USER`, `FRIGATE_PASSWORD`, `FRIGATE_CREDENTIALS_FILE`
+    (mode `0600` key=value file), and `IGNORE_TLS_ERRORS` (passes
+    `--ignore-certificate-errors` to Chromium and `-k` to `curl` probes)
+    across health checks, `CHROME_VIA_JSMPEG=auto` probing,
+    `--discover-streams`, and `--doctor`.
+  - Added browser `/login` auto-login in `frigate-helper.js` (`POST /api/login`
+    with `X-CSRF-TOKEN: 1`) that redirects directly back to the configured
+    `URL` (preserving `/#birdseye` and `/?group=...`), capped at 3 retries per
+    5 minutes in `sessionStorage` to avoid Frigate's login rate limit, with
+    `0700`/`0600` extension permissions when credentials are set.
+  - Added `FRIGATE_HIDE_CHROME` (default `false`) for edge-to-edge frameless
+    wall monitors — hides Frigate's desktop sidebar, bottom statusbar, and
+    dedicated-view Back/PiP toolbar, and zeroes out auto-fill margins.
+  - Added `FRIGATE_DARK_MODE="System"`, `FRIGATE_BIRDSEYE_AUTO_FILL` layout
+    support for both dedicated `/#birdseye` (`#player-container`) and
+    camera-group `/?group=...` (`.react-grid-layout.grid-layout`) views,
+    `/?group=birdseye` smart-default matching, and per-instance extension
+    scoping so a non-Frigate second Chrome display is never modified.
+  - Extended `--discover-streams` with `--user`, `--password`, and
+    `--insecure` (`-k`), `/api/version` detection, **Frigate WebUI view**
+    discovery (`/#birdseye`, `/?group=<Name>`, `/#<camera>`), and a
+    `birdseye.idle_heartbeat_fps: 1.0` tip (Frigate 0.17+) when `0`. The TUI
+    Discover Streams flow now lets operators assign either a WebUI view
+    (`MODE=chrome`) or an RTSP stream (`MODE=vlc`).
+  - Added `_doctor_check_frigate()` to `--doctor`: live Frigate version and
+    config summary, URL trap warnings (`/?Birdseye`, `/#Birdseye`, `/birdseye`)
+    with discovered group names, HTTP 401 and TLS error diagnostics, Frigate
+    0.17+ camera-restricted role warning on Birdseye, `idle_heartbeat_fps=0`
+    warning with VLC RTSP birdseye, on-disk `manifest.json` drift detection,
+    and world-readable config warning when `FRIGATE_PASSWORD` is stored inline.
+- **Memory-leak protection, scheduled recycles, and display blanking**:
+  - `INSTANCE_MAX_MEM_MB` (default `0`): sums each instance's `/proc`
+    process-tree RSS every watchdog tick and cleanly restarts only the leaking
+    instance before kernel OOM can hang SSH or kill the second display; live
+    RSS is reported in `--status` and `--status --json`.
+  - `SERVICE_MEMORY_MAX` (default blank): writes systemd `MemoryMax=` and
+    `OOMPolicy=continue` into the generated unit on `--install`/`--update`.
+  - `RESTART_SCHEDULE` (default blank): local 24h `HH:MM` clean daily recycle
+    (requires ≥300 s uptime, staggers instance 2 by +60 s, does not count
+    against restart-storm backoff).
+  - `DISPLAY_OFF_AT` / `DISPLAY_ON_AT` (default blank): scheduled display
+    power-off and wake via `wlopm --off/--on <OUTPUT>` on Wayland or
+    `xset dpms force off/on` on X11; suppresses false output-miss, no-window,
+    and freeze alarms while blanked (`display-off` verdict) and restores power
+    on service exit.
+  - `systemd-notify WATCHDOG=1` heartbeat in the main loop when `NOTIFY_SOCKET`
+    is set.
+- **Chromium configuration & hardware-decode updates**:
+  - `CHROME_EXTRA_ARGS` (extra raw flags appended last) and `CHROME_SCALE`
+    (`--force-device-scale-factor`).
+  - Unconditional `--no-memcheck` (suppresses RPi Chromium's blocking zenity
+    low-memory dialog on ≤512 MB boards) and modern `AcceleratedVideoDecoder`,
+    `AcceleratedVideoEncoder`, `AcceleratedVideoDecodeLinuxGL`, and
+    `AcceleratedVideoDecodeLinuxZeroCopyGL` feature flags alongside legacy
+    VAAPI names.
+- **CLI, observability, TUI, and CI**:
+  - `kiosk-monitor --status --json` for machine-readable output (masks
+    `FRIGATE_PASSWORD` as `***`).
+  - Global `--config PATH` and `--debug` CLI pre-pass (accepted before or
+    after any subcommand).
+  - Automatic copy-truncate log rotation on `/tmp/kiosk-monitor-vlc-<id>.log`
+    using `LOG_MAX_BYTES` / `LOG_ROTATE_KEEP`.
+  - Additional `--doctor` checks: `~/.config/labwc/rc.xml` XML validation,
+    branded `google-chrome` warning (`--load-extension` removed in Chrome 137+),
+    `wlopm` check when blanking is configured, X11 dual-display
+    `wmctrl`/`import`/`maim` checks, and `no-window` reporting.
+  - TUI additions: `GUI_USER` menu item, Frigate auth / frameless chrome /
+    `System` dark mode, memory/schedule/display-blanking controls, and
+    terminal-fit dialog sizing with `--scrolltext`.
+  - CI checks for `shellcheck` on `tests/*.sh`, `bash -n` on
+    `kiosk-monitor.conf.sample`, embedded Python AST syntax verification, and
+    a `verify` gate in `.github/workflows/release.yml` before uploading release
+    assets; bumped `actions/checkout` to `v7.0.1` and
+    `softprops/action-gh-release` to `v3.0.5`.
+
+### Changed
+
+- Default `URL` updated to `http://frigate.local:5000/#birdseye`; `README.md`,
+  `docs/frigate-kiosk-guide.md`, `kiosk-monitor.conf.sample`, `usage()`, and
+  `kiosk-monitor.bash-completion` synced with all current flags and options.
+- Frigate theme persistence now writes valid JSON
+  (`{"theme":"dark"|"light"|"system","colorScheme":"theme-..."}`) to
+  `localStorage["frigate-ui-theme"]`, matching Frigate 0.14–0.18+'s
+  `ThemeProvider`.
+- Cold-boot `CHROME_VIA_JSMPEG=auto` recovery: when the startup `/api/config`
+  probe fails before the network or Frigate is up, the watchdog now re-probes
+  on first target reachability and relaunches immediately with
+  `force-jsmpeg.js` if `birdseye.restream: true`, rather than remaining latched
+  off until an MSE freeze occurs.
+- `force-jsmpeg.js` anchors `/api/config` matching so subpaths such as
+  `/api/config/save` are untouched and preserves `XMLHttpRequest` readyState
+  constants (`UNSENT`–`DONE`).
+- Restart-storm backoff is now non-blocking per instance
+  (`INSTANCE_BACKOFF_UNTIL`, surfaced as `backoff` in `--status`) instead of
+  blocking the watchdog loop with `sleep 300`, so a flapping display never
+  stalls supervision of the second display.
+- `DEVTOOLS_REMOTE_PORT` automatically offsets per instance (`port + id - 1`)
+  in dual-Chrome setups so both instances do not collide on one debugging port.
+- `write_waiting_page()` writes atomically inside the instance profile
+  directory (avoiding Debian 13 `fs.protected_regular=2` conflicts in `/tmp`)
+  and escapes `</` in embedded URLs.
+- `write_effective_config_file()` sets mode `0640` on `kiosk-monitor.conf`
+  when `FRIGATE_PASSWORD` is configured.
+- `ensure_apt_dependencies()` gates X11 helper packages (`x11-apps`,
+  `x11-xserver-utils`, `wmctrl`) on X11 hosts so stock Wayland trixie installs
+  do not pull unnecessary X11 packages.
+- Deferred `main_init()` to `--run`, `--doctor`, and `--status` so
+  non-runtime commands (`--version`, `--help`, `--configure`, `--reconfig`) are
+  not aborted by an invalid `MODE` or `MODE2`.
+
+### Fixed
+
+- **labwc `rc.xml` XML corruption and `labnag` error banner** (surfaced on
+  labwc 0.9.3+ / 0.20.2): `reload_labwc_window_rules()` previously prepended
+  `<!-- kiosk-monitor: relayout-nudge: ... -->` to line 1 ahead of
+  `<?xml version="1.0" encoding="UTF-8"?>`, causing libxml2 to reject
+  `~/.config/labwc/rc.xml` and discard all kiosk window rules. Relayout-nudge
+  comments are now appended at EOF after `</labwc_config>`, validated via
+  Python's `xml.etree.ElementTree`, and installed atomically; already-broken
+  managed `rc.xml` files auto-heal on startup, `--update`, and reload,
+  dismissing stale `labnag` overlays. Also fixed root-run `0600` temp-file
+  permissions in `ensure_labwc_window_rules()`.
+- **labwc `skipTaskbar="yes"` blinding `zwlr_foreign_toplevel` probes**: once
+  `rc.xml` parsed cleanly on labwc 0.20.2, `skipTaskbar="yes"` caused labwc
+  to omit `zwlr_foreign_toplevel_handle_v1` handles for kiosk windows
+  (per `labwc-config(5)`), blinding `wlrctl toplevel waitfor` and
+  `WAYLAND_PLACEMENT_VERIFY` and triggering false `no-window` restart loops on
+  healthy fullscreen VLC displays. Removed `skipTaskbar="yes"` from managed
+  `<windowRule>` entries (keeping `serverDecoration="no"` and
+  `skipWindowSwitcher="yes"`) and stripped legacy `skipTaskbar="yes"` lines
+  during `--update` auto-healing.
+- Chromium waiting-page launch bug: eliminated `$()` command substitution
+  around `resolve_chrome_launch_url()` via `RESOLVED_LAUNCH_URL` so
+  `INSTANCE_ON_WAITING_PAGE` persists in the parent shell and `log_instance`
+  output cannot corrupt the launch URL.
+- Piped `curl ... | sudo bash -s -- --install` now falls back to
+  `download_component` when `BASH_SOURCE[0]` is empty, and
+  `--install --chrome-via-jsmpeg` (and `--no-` / `--auto-`) persists
+  `CHROME_VIA_JSMPEG` into `kiosk-monitor.conf`.
+- Validated `SIGHUP` config reload (`reload_instances()` validates the updated
+  config in a subshell before stopping running instances and resets defaults
+  cleanly) and idempotent `FRIGATE_DARK_MODE=None` / `FRIGATE_THEME=None|Default`
+  opt-outs across repeated initialization passes.
+- Watchdog and probe correctness: `CLEAN_RESET` expiry via
+  `INSTANCE_HEALTHY_SINCE`, counter resets on HDMI hotplug resume, closing
+  lock FD 200 (`200>&-`) on launched Chromium/VLC/sync children,
+  `health_check_instance()` HTTP code formatting, `probe_rtsp_url()` requiring
+  `video` metadata in `ffprobe` stdout, `hash_ppm()` header parsing,
+  `wayland_probe_toplevel_outputs()` edge cases, `apply_display_overrides()`
+  X11 rotation/`--rate` and Wayland ±100 mHz refresh tolerance,
+  `refresh_outputs()` 90°/270° dimension swap, and `derive_match_pattern()`
+  stripping `?query`, `#hash`, and `user:pass@`.
+- `--doctor` `set -e` early abort on invalid runtime config;
+  `--discover-streams` query/fragment stripping, HTTPS default port `443`,
+  Docker-remap warning exemption for ports `80`/`443`/`5000`/`8971`, and
+  masked `*` `go2rtc.rtsp.password` handling.
+- TUI Cancel/ESC clobbering across input fields, `systemctl` error handling
+  under `set -e`, X11 output probing, and ASCII `>=` rendering.
+- Reference `kiosk-monitor.service` invalid `%i` placeholders (replaced with
+  `<desktop-user>` / `/run/user/1000`), ShellCheck 0.12.0 `SC2337` warnings,
+  missing-argument `shift` crashes, `--remove --purge` leaving
+  `kiosk-monitor.conf.sample`, `--update --gui-user` persistence,
+  `vlc_binary()` `PATH` fallback, `status_self()` default `LOG` display, and
+  `chromium_distro_features()` comment and binary filtering.
+
+### Removed
+
+- Dead, unimplemented `PREWARM_ENABLED`, `PREWARM_PATHS`, `PREWARM_MAX_FILES`,
+  and `PREWARM_SLICE_SIZE` config keys, TUI toggle, and documentation.
+- Unused `ENV_FILE`, `wait_for_wayland_ready()` wrapper, and pre-trixie shims
+  (`wayfire`/`labwc-pi`/`pi` fallbacks).
+- Obsolete Chromium flags (`--disable-infobars`, `--disable-translate`,
+  `TranslateUI`, `UseOzonePlatform`) and obsolete `frigate-ui-color-scheme`
+  localStorage writes.
+- Non-existent `dependencies`/`github-actions` labels in `.github/dependabot.yml`.
+
 ## [6.14.0] — 2026-07-31
 
 ### Added

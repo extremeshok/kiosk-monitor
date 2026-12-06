@@ -8,10 +8,13 @@ _kiosk_monitor() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local actions="--install --update --remove --configure --reconfig --reconfigure --status --doctor --discover-streams --logs --run --help --version --debug --config"
-    local install_opts="--url --url2 --mode --mode2 --output --output2 --gui-user --user --no-start --skip-apt --chrome-via-jsmpeg --no-chrome-via-jsmpeg --auto-chrome-via-jsmpeg --base-url --browser"
-    local update_opts="--check --local --force --skip-apt --base-url --gui-user --user --mode --browser --no-restart"
-    local remove_opts="--purge"
+    local actions="--install --update --remove --configure --reconfig --reconfigure --status --doctor --discover-streams --logs --run --help --version --config"
+    local install_opts="--url --url2 --mode --mode2 --output --output2 --gui-user --user --no-start --skip-apt --chrome-via-jsmpeg --no-chrome-via-jsmpeg --auto-chrome-via-jsmpeg --base-url --browser --config"
+    local update_opts="--check --local --force --skip-apt --base-url --gui-user --user --mode --browser --no-restart --config"
+    local remove_opts="--purge --config"
+    local run_opts="--debug --config"
+    local status_opts="--json --config"
+    local discover_opts="--rtsp-port --user --password --insecure -k --config"
     local logs_opts="--follow --no-follow --lines --all"
     local modes="chrome vlc"
 
@@ -20,7 +23,7 @@ _kiosk_monitor() {
         --mode|--mode2|--browser)
             COMPREPLY=( $(compgen -W "$modes" -- "$cur") )
             return 0 ;;
-        --gui-user|--user)
+        --gui-user)
             COMPREPLY=( $(compgen -u -- "$cur") )
             return 0 ;;
         --output|--output2)
@@ -32,7 +35,10 @@ _kiosk_monitor() {
         --lines)
             COMPREPLY=( $(compgen -W "50 100 200 500 1000 all" -- "$cur") )
             return 0 ;;
-        --url|--url2|--base-url)
+        --rtsp-port)
+            COMPREPLY=( $(compgen -W "8554 30060" -- "$cur") )
+            return 0 ;;
+        --url|--url2|--base-url|--user|--password)
             return 0 ;;
     esac
 
@@ -41,7 +47,7 @@ _kiosk_monitor() {
     local action="" i
     for (( i=1; i < COMP_CWORD; i++ )); do
         case "${COMP_WORDS[i]}" in
-            --install|--update|--remove|--configure|--reconfig|--status|--doctor|--discover-streams|--logs|--help|--version)
+            --install|--update|--remove|--configure|--reconfig|--reconfigure|--status|--doctor|--discover-streams|--logs|--run|--help|--version)
                 action="${COMP_WORDS[i]}"
                 break
                 ;;
@@ -49,10 +55,15 @@ _kiosk_monitor() {
     done
 
     case "$action" in
-        --install)  COMPREPLY=( $(compgen -W "$install_opts" -- "$cur") ); return 0 ;;
-        --update)   COMPREPLY=( $(compgen -W "$update_opts"  -- "$cur") ); return 0 ;;
-        --remove)   COMPREPLY=( $(compgen -W "$remove_opts"  -- "$cur") ); return 0 ;;
-        --logs)     COMPREPLY=( $(compgen -W "$logs_opts"    -- "$cur") ); return 0 ;;
+        --install)          COMPREPLY=( $(compgen -W "$install_opts"  -- "$cur") ); return 0 ;;
+        --update)           COMPREPLY=( $(compgen -W "$update_opts"   -- "$cur") ); return 0 ;;
+        --remove)           COMPREPLY=( $(compgen -W "$remove_opts"   -- "$cur") ); return 0 ;;
+        --run)              COMPREPLY=( $(compgen -W "$run_opts"      -- "$cur") ); return 0 ;;
+        --status)           COMPREPLY=( $(compgen -W "$status_opts"   -- "$cur") ); return 0 ;;
+        --discover-streams) COMPREPLY=( $(compgen -W "$discover_opts" -- "$cur") ); return 0 ;;
+        --logs)             COMPREPLY=( $(compgen -W "$logs_opts"     -- "$cur") ); return 0 ;;
+        --reconfig|--reconfigure|--doctor|--configure)
+                            COMPREPLY=( $(compgen -W "--config"       -- "$cur") ); return 0 ;;
     esac
 
     COMPREPLY=( $(compgen -W "$actions" -- "$cur") )

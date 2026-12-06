@@ -45,6 +45,7 @@ debug() { :; }   # silence the probe-confirmed debug log line
 reset() { NUDGES=0; SLEEPS=0; LAST_SLEEP=""; WARPS=(); REFRESH_CALLS=0; }
 
 WAYLAND_REROUTE_SETTLE_TICKS=3
+# shellcheck disable=SC2034 # consumed by wayland_settle_reroute
 WAYLAND_REROUTE_SETTLE_INTERVAL=4
 
 test_case "off-Wayland (x11): no nudges"
@@ -81,8 +82,13 @@ WAYLAND_REROUTE_SETTLE_TICKS=3
 
 # --- probe-aware settle (WAYLAND_PLACEMENT_VERIFY effectively on) ------
 wayland_placement_verify_enabled() { return 0; }
-SESSION_TYPE="wayland"; INSTANCES=(1 2)
+# shellcheck disable=SC2034 # consumed by wayland_settle_reroute
+SESSION_TYPE="wayland"
+# shellcheck disable=SC2034 # consumed by wayland_settle_reroute
+INSTANCES=(1 2)
+# shellcheck disable=SC2034 # consumed by wayland_settle_reroute
 INSTANCE_MODE=( [1]="vlc" [2]="vlc" )
+# shellcheck disable=SC2034 # consumed by wayland_settle_reroute
 INSTANCE_OUTPUT=( [1]="HDMI-A-1" [2]="HDMI-A-2" )
 
 test_case "probe available + all placed ok: settle stops after the first tick"
@@ -106,6 +112,7 @@ assert_eq "HDMI-A-2" "${WARPS[0]}"
 test_case "probe available: warp repeats each tick while still misplaced"
 assert_eq "HDMI-A-2" "${WARPS[1]}"
 
+# shellcheck disable=SC2034 # reset global consumed by wayland_settle_reroute
 WAYLAND_REROUTE_SETTLE_TICKS=3
 wayland_placement_verify_enabled() { return 1; }
 

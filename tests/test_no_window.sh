@@ -19,8 +19,11 @@ load_functions wayland_placement_verify_enabled refresh_actual_placements \
   instance_placement_ok no_window_watchdog_step instance_runtime_verdict \
   write_runtime_state
 
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_CLASS=( [1]="kiosk-monitor-vlc-1" [2]="kiosk-monitor-vlc-2" [3]="kiosk-monitor-chrome-3" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_MODE=( [1]="vlc" [2]="vlc" [3]="chrome" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_OUTPUT=( [1]="HDMI-A-1" [2]="HDMI-A-2" [3]="" )
 declare -A INSTANCE_ACTUAL_OUTPUT=()
 declare -A INSTANCE_WINDOW_ABSENT=()
@@ -32,10 +35,13 @@ declare -A INSTANCE_STALL_COUNT=()
 declare -A INSTANCE_PAUSED=()
 declare -A INSTANCE_ON_WAITING_PAGE=()
 INSTANCES=(1 2 3)
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 SESSION_TYPE="wayland"
 WAYLAND_PLACEMENT_VERIFY="auto"
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 WAYLAND_NO_WINDOW_TICKS=3
 WAYLAND_MAP_TIMEOUT=25
+# shellcheck disable=SC2034 # consumed by write_runtime_state
 SCRIPT_VERSION="test"
 
 FAKEBIN=$(mktemp -d); printf '#!/usr/bin/env bash\n' >"$FAKEBIN/python3"; chmod +x "$FAKEBIN/python3"
@@ -111,6 +117,7 @@ assert_eq "0" "${INSTANCE_NO_WINDOW_COUNT[1]}"
 
 test_case "step: absent inside the map grace is not judged"
 reset_step
+# shellcheck disable=SC2034 # consumed by no_window_watchdog_step
 INSTANCE_LAUNCHED_AT[1]=$((NOW - GRACE + 5))
 assert_succeeds "too fresh" no_window_watchdog_step 1 "$NOW"
 assert_eq "0" "${INSTANCE_NO_WINDOW_COUNT[1]}"
@@ -141,16 +148,19 @@ reset_step
 WAYLAND_PLACEMENT_VERIFY="false"
 assert_succeeds "disabled" no_window_watchdog_step 1 "$NOW"
 assert_eq "0" "${INSTANCE_NO_WINDOW_COUNT[1]}"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 WAYLAND_PLACEMENT_VERIFY="auto"
 
 # --- instance_runtime_verdict --------------------------------------------
 reset_verdict() {
   MOCK_ALIVE=yes
+  # shellcheck disable=SC2034 # consumed by instance_runtime_verdict
   INSTANCE_PID[1]="123"
   INSTANCE_PAUSED[1]="no"
   INSTANCE_WINDOW_ABSENT[1]="no"
   INSTANCE_FAIL_COUNT[1]=0
   INSTANCE_STALL_COUNT[1]=0
+  # shellcheck disable=SC2034 # consumed by instance_runtime_verdict
   INSTANCE_ON_WAITING_PAGE[1]="no"
   INSTANCE_ACTUAL_OUTPUT[1]="HDMI-A-1"
 }
@@ -161,6 +171,7 @@ assert_eq "healthy" "$(instance_runtime_verdict 1)"
 
 test_case "verdict: paused output wins"
 reset_verdict
+# shellcheck disable=SC2034 # consumed by instance_runtime_verdict
 INSTANCE_PAUSED[1]="yes"
 assert_eq "output-disconnected" "$(instance_runtime_verdict 1)"
 
@@ -184,11 +195,13 @@ assert_eq "source-unreachable" "$(instance_runtime_verdict 1)"
 
 test_case "verdict: a single failed probe does not flag a healthy feed"
 reset_verdict
+# shellcheck disable=SC2034 # consumed by instance_runtime_verdict
 INSTANCE_FAIL_COUNT[1]=1
 assert_eq "healthy" "$(instance_runtime_verdict 1)"
 
 test_case "verdict: wrong output"
 reset_verdict
+# shellcheck disable=SC2034 # consumed by instance_runtime_verdict
 INSTANCE_ACTUAL_OUTPUT[1]="HDMI-A-2"
 assert_eq "wrong-output" "$(instance_runtime_verdict 1)"
 
@@ -199,6 +212,7 @@ assert_eq "stalling" "$(instance_runtime_verdict 1)"
 
 test_case "verdict: one static frame on an idle camera stays healthy"
 reset_verdict
+# shellcheck disable=SC2034 # consumed by instance_runtime_verdict
 INSTANCE_STALL_COUNT[1]=1
 assert_eq "healthy" "$(instance_runtime_verdict 1)"
 
@@ -223,4 +237,5 @@ test_case "snapshot: healthy instance reads healthy"
 reset_verdict
 write_runtime_state
 assert_match "STATE_1_VERDICT=healthy" "$(cat "$STATE_FILE")"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 INSTANCES=(1 2 3)

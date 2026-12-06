@@ -9,14 +9,100 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify syntax, ShellCheck, and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck python3
+
+      - name: bash -n (syntax)
+        run: |
+          bash -n kiosk-monitor.sh
+          bash -n kiosk-monitor.conf.sample
+          bash -n kiosk-monitor.bash-completion
+          bash -n docs/media/record-tui.sh
+          for f in tests/*.sh; do
+            [[ -f "$f" ]] && bash -n "$f"
+          done
+
+      - name: ShellCheck
+        run: |
+          shellcheck -x -S warning kiosk-monitor.sh
+          shellcheck -x -S warning kiosk-monitor.bash-completion docs/media/record-tui.sh
+          shellcheck -x -S warning tests/*.sh
+
+      - name: Embedded Python syntax check
+        run: |
+          python3 - <<'PY'
+          import ast, re, sys
+
+          text = open("kiosk-monitor.sh", encoding="utf-8").read()
+          lines = text.splitlines()
+          blocks = []
+
+          heredoc_re = re.compile(r"<<(-?)\s*'(PY[A-Z0-9_]*)'")
+          i = 0
+          while i < len(lines):
+              line = lines[i]
+              if not line.lstrip().startswith("#") and "python3" in line:
+                  m = heredoc_re.search(line)
+                  if m:
+                      strip_tabs = m.group(1) == "-"
+                      delim = m.group(2)
+                      start = i + 2
+                      body = []
+                      i += 1
+                      found_end = False
+                      while i < len(lines):
+                          cur = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                          if cur.strip() == delim:
+                              found_end = True
+                              break
+                          body.append(cur)
+                          i += 1
+                      if not found_end:
+                          sys.exit(f"kiosk-monitor.sh:{start}: unterminated heredoc {delim}")
+                      blocks.append((f"heredoc:{delim}", start, "\n".join(body)))
+              i += 1
+
+          inline_re = re.compile(r"(?<!\w)python3\s+-c\s+'((?:[^']|'\\'')*)'")
+          for m in inline_re.finditer(text):
+              line_start = text.rfind("\n", 0, m.start()) + 1
+              if text[line_start:m.start()].lstrip().startswith("#"):
+                  continue
+              start = text[:m.start()].count("\n") + 1
+              src = m.group(1).replace("'\\''", "'")
+              blocks.append(("inline:-c", start, src))
+
+          if not blocks:
+              sys.exit("ERROR: no embedded Python blocks found in kiosk-monitor.sh")
+
+          for kind, start, src in blocks:
+              ast.parse(src, filename=f"kiosk-monitor.sh:{start} ({kind})")
+          print(f"OK: parsed {len(blocks)} embedded Python block(s)")
+          PY
+
+      - name: Run bash test harness
+        run: tests/run.sh
+
   release-assets:
     name: Build + attach release assets
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -65,7 +151,7 @@ jobs:
           )
 
       - name: Upload release assets
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: ${{ github.ref_name }}
           draft: false

@@ -30,7 +30,9 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 load_functions wayland_placement_verify_enabled refresh_actual_placements instance_placement_ok placement_watchdog_step
 
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_CLASS=( [1]="kiosk-monitor-vlc-1" [2]="kiosk-monitor-vlc-2" [3]="kiosk-monitor-chrome-3" )
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A INSTANCE_MODE=( [1]="vlc" [2]="vlc" [3]="chrome" )
 declare -A INSTANCE_OUTPUT=( [1]="HDMI-A-1" [2]="HDMI-A-2" [3]="" )
 declare -A INSTANCE_ACTUAL_OUTPUT=()
@@ -39,6 +41,7 @@ declare -A INSTANCE_LAUNCHED_AT=()
 INSTANCES=(1 2 3)
 SESSION_TYPE="wayland"
 WAYLAND_PLACEMENT_VERIFY="auto"
+# shellcheck disable=SC2034 # consumed by placement_watchdog_step
 WAYLAND_PLACEMENT_BAD_TICKS=2
 
 # Stub python3 so `command -v python3` succeeds without needing a real
@@ -63,6 +66,7 @@ assert_succeeds "enabled" wayland_placement_verify_enabled
 test_case "disabled off-wayland"
 SESSION_TYPE="x11"
 assert_fails "x11" wayland_placement_verify_enabled
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 SESSION_TYPE="wayland"
 
 test_case "disabled when WAYLAND_PLACEMENT_VERIFY=false"
@@ -203,6 +207,7 @@ assert_eq "0" "${#RESTARTS[@]}"
 
 test_case "step: instance still inside its launch window is not judged"
 reset_step
+# shellcheck disable=SC2034 # consumed by placement_watchdog_step
 INSTANCE_LAUNCHED_AT[2]=$((NOW - 5))
 assert_succeeds "too fresh" placement_watchdog_step 2 "$NOW"
 assert_eq "0" "${INSTANCE_MISPLACED_COUNT[2]}"
@@ -212,6 +217,7 @@ reset_step
 INSTANCE_ACTUAL_OUTPUT[3]="HDMI-A-1"; INSTANCE_OUTPUT[3]="HDMI-A-2"
 assert_succeeds "chrome skipped" placement_watchdog_step 3 "$NOW"
 assert_eq "0" "${#RESTARTS[@]}"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 INSTANCE_OUTPUT[3]=""
 
 test_case "step: single-instance setup is never judged"
@@ -219,6 +225,7 @@ reset_step
 INSTANCES=(2)
 assert_succeeds "single instance" placement_watchdog_step 2 "$NOW"
 assert_eq "0" "${INSTANCE_MISPLACED_COUNT[2]}"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 INSTANCES=(1 2 3)
 
 test_case "step: verification disabled -> no-op (rc 0)"
@@ -226,4 +233,5 @@ reset_step
 WAYLAND_PLACEMENT_VERIFY="false"
 assert_succeeds "disabled" placement_watchdog_step 2 "$NOW"
 assert_eq "0" "${INSTANCE_MISPLACED_COUNT[2]}"
+# shellcheck disable=SC2034 # reset global consumed by loaded functions
 WAYLAND_PLACEMENT_VERIFY="auto"

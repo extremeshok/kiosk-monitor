@@ -67,6 +67,7 @@ test_case "VLC_CLOCK_JITTER override is honored"
 VLC_CLOCK_JITTER="800"
 out=$(flags_for "rtsp://host/s")
 assert_match "clock-jitter=800" "$out"
+# shellcheck disable=SC2034 # reset global consumed by vlc_hardening_flags
 VLC_CLOCK_JITTER="0"
 
 # --- VLC_CLOCK_SYNCHRO --------------------------------------------------
@@ -74,6 +75,7 @@ test_case "VLC_CLOCK_SYNCHRO=-1 restores VLC default (omits the flag)"
 VLC_CLOCK_SYNCHRO="-1"
 out=$(flags_for "rtsp://host/s")
 assert_no_match "clock-synchro" "$out"
+# shellcheck disable=SC2034 # reset global consumed by vlc_hardening_flags
 VLC_CLOCK_SYNCHRO="0"
 
 # --- network cache precedence -----------------------------------------
@@ -83,12 +85,14 @@ out=$(flags_for "rtsp://host/s")
 # hardening must NOT emit its own --network-caching (the launcher adds the
 # explicit one separately, which would otherwise duplicate/conflict)
 assert_no_match "network-caching" "$out"
+# shellcheck disable=SC2034 # reset global consumed by vlc_hardening_flags
 VLC_NETWORK_CACHING=""
 
 test_case "VLC_NETWORK_CACHING_DEFAULT override is honored"
 VLC_NETWORK_CACHING_DEFAULT="2500"
 out=$(flags_for "rtsp://host/s")
 assert_match "network-caching=2500" "$out"
+# shellcheck disable=SC2034 # reset global consumed by vlc_hardening_flags
 VLC_NETWORK_CACHING_DEFAULT="1500"
 
 # --- master switch -----------------------------------------------------
@@ -102,6 +106,7 @@ VLC_RTSP_HARDENING="true"
 out=$(flags_for "http://host/stream.m3u8")
 assert_match "clock-jitter=0" "$out"
 assert_no_match "rtsp-tcp" "$out"
+# shellcheck disable=SC2034 # reset global consumed by vlc_hardening_flags
 VLC_RTSP_HARDENING="auto"
 
 trap _summary EXIT

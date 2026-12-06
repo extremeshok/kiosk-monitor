@@ -52,22 +52,15 @@ for f in "${TEST_FILES[@]}"; do
   total_files=$((total_files + 1))
   printf -- '--- %s ---\n' "$f"
   set +e
-  if [ "$VERBOSE" = "1" ]; then
-    bash "$f"
-  else
-    # Capture output; show it only on failure or on the summary line.
-    out=$(bash "$f" 2>&1)
-  fi
+  out=$(bash "$f" 2>&1)
   rc=$?
   set -e
-  if [ "$VERBOSE" != "1" ]; then
+  if [ "$VERBOSE" = "1" ] || [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$out"
+  else
     # Always show the summary (last line of each test file's output)
-    # plus, if it failed, all of its output for diagnostics.
-    if [ "$rc" -ne 0 ]; then
-      printf '%s\n' "$out"
-    else
-      printf '%s\n' "$out" | tail -1
-    fi
+    # when not in verbose mode and the file passed.
+    printf '%s\n' "$out" | tail -1
   fi
   # Tally per-file passed/failed by parsing the summary line.
   summary=$(printf '%s\n' "${out:-}" | grep -E ': [0-9]+ passed, [0-9]+ failed' | tail -1 || true)

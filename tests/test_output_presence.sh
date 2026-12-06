@@ -32,9 +32,11 @@
 load_functions refresh_outputs _refresh_outputs_x11 instance_output_present
 
 # --- globals the functions read/write ---------------------------------
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 declare -A OUTPUT_GEOMETRY=()
 OUTPUTS_NAMES=()
 declare -A INSTANCE_OUTPUT=()
+# shellcheck disable=SC2034 # consumed by loaded kiosk-monitor functions
 SESSION_TYPE="wayland"
 
 # A KIOSK_DRM_DIR with no matching connector, so the kernel fallback stays
@@ -117,6 +119,7 @@ DRM_OK=$(mktemp -d)
 mkdir -p "$DRM_OK/card1-HDMI-A-2"
 printf 'connected\n' >"$DRM_OK/card1-HDMI-A-2/status"
 OUTPUTS_NAMES=( "HDMI-A-1" )
+# shellcheck disable=SC2034 # consumed by instance_output_present
 INSTANCE_OUTPUT[2]="HDMI-A-2"
 KIOSK_DRM_DIR="$DRM_OK" assert_succeeds "DRM connected" instance_output_present 2
 

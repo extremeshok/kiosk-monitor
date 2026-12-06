@@ -119,6 +119,7 @@ watchdog_tick "FRAME2" last_hash stall_count first_frame_seen
 assert_eq "yes" "$first_frame_seen"
 
 test_case "delayed connect: stalling AFTER the connect counts normally"
+# shellcheck disable=SC2034 # passed by nameref to watchdog_tick
 last_hash=""
 stall_count=0
 first_frame_seen="no"
