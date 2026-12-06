@@ -150,10 +150,30 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY' > dist/RELEASE_NOTES.md
+          import os, re, sys
+
+          ver = os.environ["REF_NAME"].lstrip("v").split("-", 1)[0]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"(^## \[{re.escape(ver)}\].*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if m:
+              lines = m.group(1).strip().splitlines()
+              if lines and lines[0].startswith("## ["):
+                  lines = lines[1:]
+              print("\n".join(lines).strip())
+          else:
+              print(f"Release {os.environ['REF_NAME']}")
+          PY
+
       - name: Upload release assets
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: ${{ github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
           draft: false
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}
           files: |

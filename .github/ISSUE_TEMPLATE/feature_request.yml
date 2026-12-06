@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new capability, integration, or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / problem to solve
+      description: What display setup or workflow are you trying to run?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like kiosk-monitor to handle this?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or external scripts you use today.
+    validations:
+      required: false

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, Setup Help & Show-and-Tell
+    url: https://github.com/extremeshok/kiosk-monitor/discussions
+    about: Ask configuration questions, share your wall-monitor build, or discuss ideas in GitHub Discussions.

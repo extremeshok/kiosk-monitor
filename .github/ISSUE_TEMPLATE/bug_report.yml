@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a bug or unexpected behaviour in kiosk-monitor
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Including `--version`, `--doctor`, and `--status` output helps reproduce and fix issues much faster.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: kiosk-monitor version
+      description: Output of `kiosk-monitor --version`
+      placeholder: "6.15.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Hardware, OS & desktop session
+      description: e.g. Raspberry Pi 5, Raspberry Pi OS trixie 64-bit, Wayland (labwc) or X11
+      placeholder: "Pi 5, Raspberry Pi OS trixie 64-bit, Wayland/labwc 0.20.2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics (`--doctor` and `--status`)
+      description: Paste output of `sudo kiosk-monitor --doctor` and `kiosk-monitor --status` (redact any passwords or private hostnames).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste recent lines from `sudo kiosk-monitor --logs --no-follow --lines 80` or `/dev/shm/kiosk.log`.
+      render: text
+    validations:
+      required: false
