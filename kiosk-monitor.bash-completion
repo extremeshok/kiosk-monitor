@@ -8,15 +8,31 @@ _kiosk_monitor() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local actions="--install --update --remove --configure --reconfig --reconfigure --status --doctor --discover-streams --logs --run --help --version --config"
+    local actions="--install --update --remove --configure --reconfig --reconfigure --status --doctor --display --next --navigate --screenshot --discover-streams --logs --run --help --version --config"
     local install_opts="--url --url2 --mode --mode2 --output --output2 --gui-user --user --no-start --no-interactive --skip-apt --chrome-via-jsmpeg --no-chrome-via-jsmpeg --auto-chrome-via-jsmpeg --base-url --browser --config"
     local update_opts="--check --local --force --skip-apt --base-url --gui-user --user --mode --browser --no-restart --config"
     local remove_opts="--purge --config"
     local run_opts="--debug --config"
     local status_opts="--json --config"
+    local display_opts="on off --config"
+    local next_opts="1 2 all --config"
+    local navigate_opts="1 2 --duration --config"
+    local screenshot_opts="1 2 -o --output --config"
     local discover_opts="--rtsp-port --user --password --api-key --api-key-file --insecure -k --config"
     local logs_opts="--follow --no-follow --lines --all"
     local modes="chrome vlc"
+
+    # Determine the primary action first so context-sensitive flags like --output
+    # resolve appropriately (--install connector name vs --screenshot file path).
+    local action="" i
+    for (( i=1; i < COMP_CWORD; i++ )); do
+        case "${COMP_WORDS[i]}" in
+            --install|--update|--remove|--configure|--reconfig|--reconfigure|--status|--doctor|--display|--next|--navigate|--screenshot|--discover-streams|--logs|--run|--help|--version)
+                action="${COMP_WORDS[i]}"
+                break
+                ;;
+        esac
+    done
 
     # Value completion for options that take arguments.
     case "$prev" in
@@ -26,11 +42,27 @@ _kiosk_monitor() {
         --gui-user)
             COMPREPLY=( $(compgen -u -- "$cur") )
             return 0 ;;
-        --output|--output2)
+        --output)
+            if [ "$action" = "--screenshot" ]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "HDMI-A-1 HDMI-A-2 DP-1 DP-2" -- "$cur") )
+            fi
+            return 0 ;;
+        --output2)
             COMPREPLY=( $(compgen -W "HDMI-A-1 HDMI-A-2 DP-1 DP-2" -- "$cur") )
             return 0 ;;
-        --config|--api-key-file)
+        -o|--config|--api-key-file)
             COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0 ;;
+        --display)
+            COMPREPLY=( $(compgen -W "on off" -- "$cur") )
+            return 0 ;;
+        --next)
+            COMPREPLY=( $(compgen -W "1 2 all" -- "$cur") )
+            return 0 ;;
+        --duration)
+            COMPREPLY=( $(compgen -W "30 60 120 300 0" -- "$cur") )
             return 0 ;;
         --lines)
             COMPREPLY=( $(compgen -W "50 100 200 500 1000 all" -- "$cur") )
@@ -42,28 +74,20 @@ _kiosk_monitor() {
             return 0 ;;
     esac
 
-    # Determine the primary action from the first action-like arg so we can
-    # offer action-specific options.
-    local action="" i
-    for (( i=1; i < COMP_CWORD; i++ )); do
-        case "${COMP_WORDS[i]}" in
-            --install|--update|--remove|--configure|--reconfig|--reconfigure|--status|--doctor|--discover-streams|--logs|--run|--help|--version)
-                action="${COMP_WORDS[i]}"
-                break
-                ;;
-        esac
-    done
-
     case "$action" in
-        --install)          COMPREPLY=( $(compgen -W "$install_opts"  -- "$cur") ); return 0 ;;
-        --update)           COMPREPLY=( $(compgen -W "$update_opts"   -- "$cur") ); return 0 ;;
-        --remove)           COMPREPLY=( $(compgen -W "$remove_opts"   -- "$cur") ); return 0 ;;
-        --run)              COMPREPLY=( $(compgen -W "$run_opts"      -- "$cur") ); return 0 ;;
-        --status)           COMPREPLY=( $(compgen -W "$status_opts"   -- "$cur") ); return 0 ;;
-        --discover-streams) COMPREPLY=( $(compgen -W "$discover_opts" -- "$cur") ); return 0 ;;
-        --logs)             COMPREPLY=( $(compgen -W "$logs_opts"     -- "$cur") ); return 0 ;;
+        --install)          COMPREPLY=( $(compgen -W "$install_opts"    -- "$cur") ); return 0 ;;
+        --update)           COMPREPLY=( $(compgen -W "$update_opts"     -- "$cur") ); return 0 ;;
+        --remove)           COMPREPLY=( $(compgen -W "$remove_opts"     -- "$cur") ); return 0 ;;
+        --run)              COMPREPLY=( $(compgen -W "$run_opts"        -- "$cur") ); return 0 ;;
+        --status)           COMPREPLY=( $(compgen -W "$status_opts"     -- "$cur") ); return 0 ;;
+        --display)          COMPREPLY=( $(compgen -W "$display_opts"    -- "$cur") ); return 0 ;;
+        --next)             COMPREPLY=( $(compgen -W "$next_opts"       -- "$cur") ); return 0 ;;
+        --navigate)         COMPREPLY=( $(compgen -W "$navigate_opts"   -- "$cur") ); return 0 ;;
+        --screenshot)       COMPREPLY=( $(compgen -W "$screenshot_opts" -- "$cur") ); return 0 ;;
+        --discover-streams) COMPREPLY=( $(compgen -W "$discover_opts"   -- "$cur") ); return 0 ;;
+        --logs)             COMPREPLY=( $(compgen -W "$logs_opts"       -- "$cur") ); return 0 ;;
         --reconfig|--reconfigure|--doctor|--configure)
-                            COMPREPLY=( $(compgen -W "--config"       -- "$cur") ); return 0 ;;
+                            COMPREPLY=( $(compgen -W "--config"         -- "$cur") ); return 0 ;;
     esac
 
     COMPREPLY=( $(compgen -W "$actions" -- "$cur") )

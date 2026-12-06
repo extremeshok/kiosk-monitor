@@ -30,10 +30,10 @@
     "@type": "SoftwareApplication",
     "name": "kiosk-monitor",
     "headline": "Self-Healing Single & Dual-HDMI Kiosk Watchdog for Raspberry Pi OS",
-    "description": "Self-contained Bash kiosk watchdog with interactive TUI for Raspberry Pi OS trixie (Wayland/labwc and X11). Supervises Chromium and hardware-decoded VLC across one or two HDMI outputs with pixel-freeze detection, Frigate NVR JSMpeg bypass, Home Assistant MQTT Auto-Discovery, CDP playlist rotation, and pull-based remote fleet config.",
+    "description": "Self-contained Bash kiosk watchdog with interactive TUI for Raspberry Pi OS trixie (Wayland/labwc and X11). Supervises Chromium and hardware-decoded VLC across one or two HDMI outputs with pixel-freeze detection, Frigate NVR JSMpeg bypass, Home Assistant MQTT Auto-Discovery, alert webhooks, remote CLI control, CDP playlist rotation, and pull-based remote fleet config.",
     "applicationCategory": "UtilitiesApplication",
     "operatingSystem": "Raspberry Pi OS (Debian 13 trixie, Linux)",
-    "softwareVersion": "6.17.0",
+    "softwareVersion": "6.18.0",
     "url": "https://extremeshok.github.io/kiosk-monitor/",
     "downloadUrl": "https://github.com/extremeshok/kiosk-monitor/releases/latest",
     "installUrl": "https://extremeshok.github.io/kiosk-monitor/#builder",
@@ -223,19 +223,36 @@
     /* Hero */
     .hero {
       padding: 48px 0 40px;
+      min-width: 0;
+      max-width: 100%;
+      overflow-x: clip;
     }
 
     .hero-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
-      gap: 36px;
+      grid-template-columns: minmax(0, 1.14fr) minmax(0, 0.86fr);
+      gap: 32px;
       align-items: center;
+    }
+
+    .hero-grid > *,
+    .builder-grid > *,
+    .tui-grid > * {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .hero-copy {
+      min-width: 0;
+      max-width: 100%;
     }
 
     .eyebrow {
       display: inline-flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 8px;
+      max-width: 100%;
       padding: 5px 12px;
       border-radius: 999px;
       background: var(--surface);
@@ -275,8 +292,19 @@
     .hero-actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 22px;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+
+    .hero-actions .btn {
+      padding: 9px 12px;
+      font-size: 0.84rem;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .hero-actions .btn-primary {
+      padding: 9px 14px;
     }
 
     .btn {
@@ -342,6 +370,9 @@
       border-radius: var(--radius);
       padding: 12px;
       box-shadow: var(--shadow);
+      min-width: 0;
+      max-width: 100%;
+      width: 100%;
     }
 
     .pill-switch {
@@ -360,6 +391,7 @@
       border-radius: 999px;
       padding: 3px;
       gap: 2px;
+      max-width: 100%;
     }
 
     .pill-tab {
@@ -372,6 +404,7 @@
       padding: 5px 12px;
       border-radius: 999px;
       cursor: pointer;
+      white-space: nowrap;
       transition: background 0.15s ease, color 0.15s ease;
     }
 
@@ -387,22 +420,73 @@
       background: var(--bg-deep);
       border: 1px solid var(--border);
       border-radius: var(--radius-sm);
-      padding: 10px 12px;
+      padding: 8px 10px;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .pill-cmd-wrap {
+      position: relative;
+      display: flex;
+      flex: 1;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+
+    .pill-cmd-wrap::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 6px;
+      width: 28px;
+      background: linear-gradient(to right, rgba(9, 13, 18, 0), var(--bg-deep));
+      pointer-events: none;
     }
 
     .pill-cmd {
+      display: block;
       margin: 0;
       flex: 1;
       min-width: 0;
-      font-size: 0.8rem;
+      max-width: 100%;
+      padding: 2px 24px 5px 2px;
+      font-size: 0.78rem;
+      line-height: 1.45;
       color: #d2e4f8;
       white-space: nowrap;
       overflow-x: auto;
       scrollbar-width: thin;
+      scrollbar-color: var(--border-strong) transparent;
+    }
+
+    .pill-cmd::-webkit-scrollbar,
+    .code-viewport::-webkit-scrollbar {
+      height: 6px;
+      width: 7px;
+    }
+
+    .pill-cmd::-webkit-scrollbar-track,
+    .code-viewport::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .pill-cmd::-webkit-scrollbar-thumb,
+    .code-viewport::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 999px;
+    }
+
+    .pill-cmd::-webkit-scrollbar-thumb:hover,
+    .code-viewport::-webkit-scrollbar-thumb:hover {
+      background: var(--text-dim);
     }
 
     .hero-media {
       position: relative;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .hero-media-frame {
@@ -470,6 +554,7 @@
     section.block {
       padding: 56px 0;
       border-top: 1px solid rgba(42, 50, 62, 0.65);
+      scroll-margin-top: 64px;
     }
 
     .section-head {
@@ -553,7 +638,7 @@
 
     .builder-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+      grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
       gap: 22px;
       align-items: start;
     }
@@ -562,6 +647,8 @@
       display: flex;
       flex-direction: column;
       gap: 14px;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .card {
@@ -569,6 +656,8 @@
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 18px;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .card-highlight {
@@ -580,7 +669,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px 12px;
       margin-bottom: 14px;
     }
 
@@ -708,6 +798,7 @@
     }
 
     .seg-3 { grid-template-columns: repeat(3, 1fr); }
+    .seg-mode { width: 204px; max-width: 100%; }
 
     .seg button {
       border: 0;
@@ -845,17 +936,19 @@
       border-radius: var(--radius-lg);
       overflow: hidden;
       box-shadow: var(--shadow);
+      min-width: 0;
+      max-width: 100%;
     }
 
     .output-tabs {
       display: flex;
       background: var(--bg-deep);
       border-bottom: 1px solid var(--border);
-      overflow-x: auto;
     }
 
     .output-tab {
-      flex: 1 0 auto;
+      flex: 1 1 0;
+      min-width: 0;
       border: 0;
       border-bottom: 2px solid transparent;
       background: transparent;
@@ -863,12 +956,12 @@
       font-family: inherit;
       font-size: 0.83rem;
       font-weight: 600;
-      padding: 13px 14px;
+      padding: 12px 10px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 7px;
+      gap: 6px;
       white-space: nowrap;
       transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
     }
@@ -888,19 +981,22 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding: 10px 14px;
+      gap: 8px;
+      flex-wrap: nowrap;
+      padding: 9px 12px;
       background: var(--surface-2);
       border-bottom: 1px solid var(--border);
+      min-width: 0;
     }
 
     .output-meta {
       display: flex;
       align-items: center;
       gap: 8px;
-      flex-wrap: wrap;
-      font-size: 0.78rem;
+      flex-wrap: nowrap;
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 0.75rem;
       color: var(--text-muted);
     }
 
@@ -908,12 +1004,27 @@
       font-family: var(--font-mono);
       color: var(--cyan);
       font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .output-toolbar .pill-tabs {
+      padding: 2px;
+      flex-shrink: 0;
+    }
+
+    .output-toolbar .pill-tab {
+      padding: 4px 9px;
+      font-size: 0.72rem;
     }
 
     .output-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
     .code-viewport {
@@ -921,13 +1032,17 @@
       padding: 16px;
       background: #0a0e14;
       color: #dbeafe;
-      font-size: 0.8rem;
+      font-size: 0.79rem;
       line-height: 1.58;
       overflow: auto;
       max-height: 540px;
       min-height: 290px;
-      white-space: pre;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       tab-size: 2;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border-strong) #0a0e14;
     }
 
     .output-footer {
@@ -1121,7 +1236,7 @@
     /* Guides Grid */
     .guides-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 16px;
     }
 
@@ -1223,11 +1338,17 @@
     .footer-links a:hover { color: var(--text); }
 
     /* Responsive */
+    @media (max-width: 1099px) {
+      .guides-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
     @media (max-width: 1024px) {
       .hero-grid,
       .builder-grid,
       .tui-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
 
       .output-wrap {
@@ -1235,14 +1356,54 @@
       }
     }
 
-    @media (max-width: 680px) {
+    @media (max-width: 640px) {
       .nav-links a:not(.nav-gh) { display: none; }
-      .hero { padding: 30px 0 28px; }
+      .hero { padding: 28px 0 26px; }
+      .eyebrow { border-radius: 14px; }
       section.block { padding: 40px 0; }
       .field-grid,
       .field-grid-3,
-      .hero-stats {
-        grid-template-columns: 1fr;
+      .hero-stats,
+      .guides-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .pill-cmd-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+      }
+
+      .pill-cmd-row .btn {
+        width: 100%;
+      }
+
+      .output-tabs {
+        flex-wrap: wrap;
+      }
+
+      .output-tab {
+        flex: 1 1 auto;
+        padding: 10px 8px;
+        font-size: 0.79rem;
+      }
+
+      .output-toolbar,
+      .output-meta {
+        flex-wrap: wrap;
+      }
+
+      .switch-row {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .switch-meta {
+        flex: 1 1 180px;
+      }
+
+      .seg-mode {
+        width: 100%;
       }
     }
   </style>
@@ -1253,7 +1414,7 @@
       <a class="brand" href="#top" aria-label="kiosk-monitor home">
         <span class="brand-dot" aria-hidden="true"></span>
         <span>kiosk-monitor</span>
-        <span class="ver-pill">v6.17.0</span>
+        <span class="ver-pill">v6.18.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="#builder">Config Builder</a>
@@ -1271,7 +1432,7 @@
   <main id="top">
     <section class="ambient-bg hero">
       <div class="container hero-grid">
-        <div>
+        <div class="hero-copy">
           <div class="eyebrow">
             <strong>Raspberry Pi OS trixie</strong>
             <span>&middot;</span>
@@ -1306,7 +1467,9 @@
               <span class="help-text">Stock Raspberry Pi OS trixie (64-bit Desktop)</span>
             </div>
             <div class="pill-cmd-row">
-              <pre class="pill-cmd" id="hero-install-cmd">curl -fsSL https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kiosk-monitor.sh | sudo bash -s -- --install</pre>
+              <div class="pill-cmd-wrap">
+                <code class="pill-cmd" id="hero-install-cmd">curl -fsSL https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kiosk-monitor.sh | sudo bash -s -- --install</code>
+              </div>
               <button type="button" class="btn btn-sm" id="hero-copy-btn">Copy</button>
             </div>
           </div>
@@ -1342,7 +1505,7 @@
             <div class="section-kicker">Interactive Generator</div>
             <h2>Kiosk Config &amp; Install Builder</h2>
             <p class="section-desc">
-              Pick a preset or customize your displays, power schedule, Frigate helper, Home Assistant MQTT Auto-Discovery, or fleet sync. Outputs update live with shell-safe quoting and valid Raspberry Pi Imager <code>cloud-init</code> YAML.
+              Pick a preset or customize your displays, power schedule, Frigate helper, Home Assistant MQTT Auto-Discovery, alert webhooks, or fleet sync. Outputs update live with shell-safe quoting and valid Raspberry Pi Imager <code>cloud-init</code> YAML.
             </p>
           </div>
           <button type="button" class="btn btn-sm" id="reset-builder-btn">Reset to Frigate Default</button>
@@ -1368,7 +1531,7 @@
             <div class="card">
               <div class="card-header">
                 <h3 class="card-title">Display 1 <span class="badge badge-em">Primary</span></h3>
-                <div class="seg" style="width: 210px;" role="group" aria-label="Display 1 mode">
+                <div class="seg seg-mode" role="group" aria-label="Display 1 mode">
                   <button type="button" id="mode1-chrome" class="active" data-mode1="chrome">Chromium</button>
                   <button type="button" id="mode1-vlc" data-mode1="vlc">VLC RTSP</button>
                 </div>
@@ -1644,10 +1807,10 @@
               </div>
             </div>
 
-            <!-- Home Assistant MQTT Auto-Discovery (v6.17.0) -->
+            <!-- Home Assistant MQTT Auto-Discovery -->
             <div class="card">
               <div class="card-header" id="mqtt-head">
-                <h3 class="card-title">Home Assistant MQTT Auto-Discovery <span class="badge badge-cy">v6.17.0</span></h3>
+                <h3 class="card-title">Home Assistant MQTT Auto-Discovery <span class="badge badge-cy">MQTT 3.1.1</span></h3>
                 <label class="switch" aria-label="Enable Home Assistant MQTT Auto-Discovery">
                   <input type="checkbox" id="mqttEnabled">
                   <span class="slider"></span>
@@ -1722,6 +1885,63 @@
               </div>
             </div>
 
+            <!-- Alert Webhooks (v6.18.0) -->
+            <div class="card">
+              <div class="card-header" id="alert-head">
+                <h3 class="card-title">Alert Webhooks <span class="badge badge-em">v6.18.0</span></h3>
+                <label class="switch" aria-label="Enable Alert Webhooks">
+                  <input type="checkbox" id="alertEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="alert-body" class="hidden">
+                <p class="help-text" style="margin: 0 0 12px;">
+                  Non-blocking outage alerts for storm backoff, OOM kills, disconnected HDMI outputs, dead RTSP feeds, and pixel freezes. Local-only (denied in remote config overlays).
+                </p>
+                <div class="field-grid">
+                  <div class="field full">
+                    <label class="field-label" for="alertUrl">
+                      <span>Webhook URL</span>
+                      <code>ALERT_WEBHOOK_URL</code>
+                    </label>
+                    <input type="text" id="alertUrl" value="https://ntfy.sh/my-kiosk-alerts" placeholder="https://ntfy.sh/my-kiosk-alerts" spellcheck="false">
+                    <span class="help-text">Supports <code>ntfy</code>, Discord, Slack, or generic HTTPS JSON endpoints.</span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="alertFormat">
+                      <span>Payload Format</span>
+                      <code>ALERT_WEBHOOK_FORMAT</code>
+                    </label>
+                    <select id="alertFormat">
+                      <option value="auto" selected>auto (detect from URL)</option>
+                      <option value="ntfy">ntfy (plain text + headers)</option>
+                      <option value="discord">discord (content JSON)</option>
+                      <option value="slack">slack (text JSON)</option>
+                      <option value="json">json (structured payload)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="alertCooldown">
+                      <span>Cooldown (sec)</span>
+                      <code>ALERT_COOLDOWN</code>
+                    </label>
+                    <input type="number" id="alertCooldown" min="0" max="86400" step="60" value="900">
+                  </div>
+                  <div class="field full">
+                    <label class="field-label" for="alertAuthFile">
+                      <span>Auth Header File (optional)</span>
+                      <code>ALERT_WEBHOOK_AUTH_FILE</code>
+                    </label>
+                    <input type="text" id="alertAuthFile" value="" placeholder="/etc/kiosk-monitor/alert.auth" spellcheck="false">
+                    <span class="help-text">Optional <code>0600</code> header file (e.g. <code>Authorization: Bearer ...</code>) passed via <code>curl -K -</code> stdin.</span>
+                  </div>
+                </div>
+                <div id="alert-http-warn" class="inline-alert hidden" role="status">
+                  <span>Plain <code>http://</code> webhook URL detected — setting <code>ALERT_WEBHOOK_ALLOW_INSECURE_HTTP=true</code>. Prefer HTTPS in production.</span>
+                </div>
+              </div>
+            </div>
+
             <!-- Fleet Remote Config -->
             <div class="card">
               <div class="card-header" id="remote-head">
@@ -1773,10 +1993,10 @@
                 <span>1. Quick Install</span>
               </button>
               <button type="button" class="output-tab" role="tab" id="tab-conf" aria-selected="false" aria-controls="panel-output" data-tab="conf">
-                <span>2. kiosk-monitor.conf</span>
+                <span>2. Config</span>
               </button>
               <button type="button" class="output-tab" role="tab" id="tab-cloudinit" aria-selected="false" aria-controls="panel-output" data-tab="cloudinit">
-                <span>3. cloud-init (user-data)</span>
+                <span>3. cloud-init</span>
               </button>
             </div>
 
@@ -1874,10 +2094,17 @@
               </tr>
               <tr>
                 <td>Home Assistant <strong>MQTT Auto-Discovery</strong> &amp; doorbell popups</td>
-                <td class="col-km"><span class="yes">Built-in (v6.17.0 stdlib)</span></td>
+                <td class="col-km"><span class="yes">Built-in (stdlib MQTT)</span></td>
                 <td class="no">No</td>
                 <td class="no">No</td>
                 <td class="part">Config / MQTT</td>
+              </tr>
+              <tr>
+                <td>Remote CLI (<code>--display</code>, <code>--navigate</code>, <code>--screenshot</code>) &amp; <strong>Alert Webhooks</strong></td>
+                <td class="col-km"><span class="yes">Built-in (ntfy/Discord/Slack)</span></td>
+                <td class="no">No</td>
+                <td class="no">No</td>
+                <td class="no">No</td>
               </tr>
               <tr>
                 <td>Zero-flicker <strong>CDP playlist rotation</strong> &amp; remote fleet sync</td>
@@ -1940,7 +2167,7 @@
               <span>sudo kiosk-monitor &mdash; Raspberry Pi OS trixie</span>
               <span>whiptail TUI</span>
             </div>
-            <img src="media/kiosk-monitor-demo.gif" width="900" height="444" loading="lazy" alt="Animated demonstration of the kiosk-monitor interactive terminal user interface on Raspberry Pi OS">
+            <img src="media/kiosk-monitor-demo.gif" width="900" height="444" alt="Animated demonstration of the kiosk-monitor interactive terminal user interface on Raspberry Pi OS">
           </div>
 
           <ul class="feature-list">
@@ -2016,7 +2243,7 @@
             <div>
               <div class="guide-top">
                 <span class="badge badge-cy">Smart Home</span>
-                <span class="badge badge-em">MQTT v6.17</span>
+                <span class="badge badge-em">MQTT Native</span>
               </div>
               <h3>Home Assistant Wall Dashboard</h3>
               <p>Lovelace wall panels, native MQTT Auto-Discovery sensors &amp; display power switch, motion wake, doorbell camera popups, and overnight screen blanking.</p>
@@ -2083,6 +2310,18 @@
             </div>
             <span class="guide-link">Read Recipes &rarr;</span>
           </a>
+
+          <a class="guide-card" href="https://github.com/extremeshok/kiosk-monitor/blob/main/README.md#day-to-day-commands" target="_blank" rel="noopener">
+            <div>
+              <div class="guide-top">
+                <span class="badge badge-em">CLI &amp; Alerts</span>
+                <span class="badge badge-cy">v6.18.0</span>
+              </div>
+              <h3>Remote Control CLI &amp; Alert Webhooks</h3>
+              <p>Instant <code>--display</code>, <code>--next</code>, <code>--navigate</code>, and <code>--screenshot</code> control over SSH, plus ntfy, Discord, Slack, and JSON outage webhooks.</p>
+            </div>
+            <span class="guide-link">Read CLI &amp; Alert Docs &rarr;</span>
+          </a>
         </div>
 
         <div class="eco-strip" aria-label="Supported ecosystem and platforms">
@@ -2094,6 +2333,7 @@
           <span class="chip cy">VLC RTSP</span>
           <span class="chip on">Frigate NVR</span>
           <span class="chip cy">Home Assistant MQTT</span>
+          <span class="chip on">ntfy / Discord / Slack</span>
           <span class="chip">UniFi Protect</span>
           <span class="chip">go2rtc</span>
           <span class="chip">MediaMTX</span>
@@ -2128,17 +2368,20 @@
       'use strict';
 
       var RAW_INSTALL_URL = 'https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kiosk-monitor.sh';
-      var RELEASES_API_URL = 'https://api.github.com/repos/extremeshok/kiosk-monitor/releases/latest';
-      var RELEASES_DL_BASE = 'https://github.com/extremeshok/kiosk-monitor/releases/download';
+      var LATEST_DEB_URL = 'https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb';
 
       var VALID_ROTATIONS = {
         '': true, 'normal': true, '90': true, '180': true, '270': true,
         'flipped': true, 'flipped-90': true, 'flipped-180': true, 'flipped-270': true
       };
 
+      var VALID_ALERT_FORMATS = {
+        'auto': true, 'ntfy': true, 'discord': true, 'slack': true, 'json': true
+      };
+
       var HERO_COMMANDS = {
         curl: 'curl -fsSL ' + RAW_INSTALL_URL + ' | sudo bash -s -- --install',
-        deb: 'VER=$(curl -fsSL ' + RELEASES_API_URL + ' | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])") && curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb" && sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb" && sudo kiosk-monitor'
+        deb: 'curl -fsSLO ' + LATEST_DEB_URL + ' && sudo apt-get install -y ./kiosk-monitor-all.deb && sudo kiosk-monitor'
       };
 
       var PRESETS = {
@@ -2175,6 +2418,11 @@
           mqttTls: false,
           mqttAllowCommands: true,
           mqttAllowNavigate: true,
+          alertEnabled: false,
+          alertUrl: 'https://ntfy.sh/my-kiosk-alerts',
+          alertFormat: 'auto',
+          alertCooldown: 900,
+          alertAuthFile: '',
           remoteEnabled: false,
           remoteUrl: 'https://config.example.com/kiosks/{hostname}.conf',
           remoteInterval: 300,
@@ -2438,6 +2686,11 @@
         return VALID_ROTATIONS[s] ? s : '';
       }
 
+      function cleanAlertFormat(val) {
+        var s = stripNewlines(val);
+        return VALID_ALERT_FORMATS[s] ? s : 'auto';
+      }
+
       function parsePlaylistUrls(raw) {
         return String(raw || '')
           .split(/\r?\n/)
@@ -2505,6 +2758,7 @@
         if (s.ignoreTls) return true;
         if (frigateActive && (s.frigateHideChrome || s.frigateAuthEnabled)) return true;
         if (s.mqttEnabled && stripNewlines(s.mqttHost)) return true;
+        if (s.alertEnabled && stripNewlines(s.alertUrl)) return true;
         if (s.remoteEnabled && stripNewlines(s.remoteUrl)) return true;
         if (s.mode1 === 'vlc' || (s.dualEnabled && s.mode2 === 'vlc')) return true;
         return false;
@@ -2524,7 +2778,7 @@
         lines.push('# Apply changes: sudo systemctl reload kiosk-monitor');
         lines.push('');
 
-        lines.push('# ---- Display 1 (primary) ------------------------------------------------');
+        lines.push('# ---- Display 1 (primary) ----------------------------');
         lines.push('MODE=' + shDoubleQuote(s.mode1));
         lines.push('URL=' + shDoubleQuote(urls.primaryUrl));
         if (urls.playlist.length >= 2) {
@@ -2538,7 +2792,7 @@
 
         if (s.dualEnabled) {
           lines.push('');
-          lines.push('# ---- Display 2 (secondary HDMI) -----------------------------------------');
+          lines.push('# ---- Display 2 (secondary HDMI) ---------------------');
           lines.push('MODE2=' + shDoubleQuote(s.mode2));
           lines.push('URL2=' + shDoubleQuote(urls.url2));
           lines.push('OUTPUT2=' + shDoubleQuote(s.output2 || ''));
@@ -2546,7 +2800,7 @@
 
         if (hasChrome && (scale || s.ignoreTls || frigateActive)) {
           lines.push('');
-          lines.push('# ---- Chromium -----------------------------------------------------------');
+          lines.push('# ---- Chromium ---------------------------------------');
           if (scale) {
             lines.push('CHROME_SCALE=' + shDoubleQuote(scale));
           }
@@ -2561,7 +2815,7 @@
 
         if (frigateActive && (s.frigateHideChrome || s.frigateAuthEnabled)) {
           lines.push('');
-          lines.push('# ---- Frigate NVR Helper -------------------------------------------------');
+          lines.push('# ---- Frigate NVR Helper -----------------------------');
           if (s.frigateHideChrome) {
             lines.push('FRIGATE_HIDE_CHROME=true');
           }
@@ -2573,7 +2827,7 @@
 
         if (hasVlc) {
           lines.push('');
-          lines.push('# ---- VLC Hardware RTSP --------------------------------------------------');
+          lines.push('# ---- VLC Hardware RTSP ------------------------------');
           lines.push('VLC_LOOP=true');
           lines.push('VLC_NO_AUDIO=true');
           lines.push('VLC_RTSP_HARDENING=auto');
@@ -2583,7 +2837,7 @@
         var hasStability = s.staticSignage || maxMem > 0 || s.recycleEnabled || s.blankEnabled;
         if (hasStability) {
           lines.push('');
-          lines.push('# ---- Power & Stability Guards -------------------------------------------');
+          lines.push('# ---- Power & Stability Guards -----------------------');
           if (s.staticSignage) {
             lines.push('STALL_RETRIES=0');
           }
@@ -2604,7 +2858,7 @@
           var mUser = stripNewlines(s.mqttUser);
           var mPassFile = stripNewlines(s.mqttPasswordFile);
           lines.push('');
-          lines.push('# ---- Home Assistant MQTT Auto-Discovery (v6.17.0) -----------------------');
+          lines.push('# ---- Home Assistant MQTT Auto-Discovery -------------');
           lines.push('MQTT_HOST=' + shDoubleQuote(s.mqttHost));
           lines.push('MQTT_PORT=' + shDoubleQuote(String(mPort)));
           lines.push('MQTT_TLS=' + shDoubleQuote(s.mqttTls ? 'true' : 'false'));
@@ -2619,13 +2873,31 @@
           lines.push('MQTT_ALLOW_NAVIGATE=' + shDoubleQuote((s.mqttAllowCommands && s.mqttAllowNavigate) ? 'true' : 'false'));
         }
 
+        if (s.alertEnabled && stripNewlines(s.alertUrl)) {
+          var aUrl = stripNewlines(s.alertUrl);
+          var aFmt = cleanAlertFormat(s.alertFormat);
+          var aCooldown = clampInt(s.alertCooldown, 0, 86400, 900);
+          var aAuth = stripNewlines(s.alertAuthFile);
+          lines.push('');
+          lines.push('# ---- Alert Webhooks (local-only) --------------------');
+          lines.push('ALERT_WEBHOOK_URL=' + shDoubleQuote(aUrl));
+          lines.push('ALERT_WEBHOOK_FORMAT=' + shDoubleQuote(aFmt));
+          lines.push('ALERT_COOLDOWN=' + aCooldown);
+          if (aAuth) {
+            lines.push('ALERT_WEBHOOK_AUTH_FILE=' + shDoubleQuote(aAuth));
+          }
+          if (/^http:\/\//i.test(aUrl)) {
+            lines.push('ALERT_WEBHOOK_ALLOW_INSECURE_HTTP=true');
+          }
+        }
+
         if (s.remoteEnabled && stripNewlines(s.remoteUrl)) {
           var rUrl = stripNewlines(s.remoteUrl);
           var rInterval = clampInt(s.remoteInterval, 0, 86400, 300);
           if (rInterval > 0 && rInterval < 60) rInterval = 60;
           var rAuth = stripNewlines(s.remoteAuthFile);
           lines.push('');
-          lines.push('# ---- Pull-Based Remote Fleet Config -------------------------------------');
+          lines.push('# ---- Pull-Based Remote Fleet Config -----------------');
           lines.push('REMOTE_CONFIG_URL=' + shDoubleQuote(rUrl));
           lines.push('REMOTE_CONFIG_INTERVAL=' + rInterval);
           if (rAuth) {
@@ -2656,6 +2928,12 @@
           hints.push('# Create MQTT password file (readable by desktop user, mode 0640):');
           hints.push('# sudo sh -c \'umask 027 && printf "CHANGE_ME_MQTT_PASSWORD\\n" > ' + mSafe + ' && chown root:"${SUDO_USER:-pi}" ' + mSafe + '\'');
         }
+        if (s.alertEnabled && stripNewlines(s.alertUrl) && stripNewlines(s.alertAuthFile)) {
+          var aPath = stripNewlines(s.alertAuthFile);
+          var aSafe = aPath.replace(/'/g, '');
+          hints.push('# Create alert webhook auth header file (readable by desktop user, mode 0640):');
+          hints.push('# sudo sh -c \'umask 027 && printf "Authorization: Bearer CHANGE_ME\\n" > ' + aSafe + ' && chown root:"${SUDO_USER:-pi}" ' + aSafe + '\'');
+        }
         if (s.remoteEnabled && stripNewlines(s.remoteUrl) && stripNewlines(s.remoteAuthFile)) {
           var rPath = stripNewlines(s.remoteAuthFile);
           var rSafe = rPath.replace(/'/g, '');
@@ -2682,11 +2960,9 @@
           if (frigateActive && s.chromeViaJsmpeg === 'false') flags.push('--no-chrome-via-jsmpeg');
 
           if (method === 'deb') {
-            out.push('VER=$(curl -fsSL ' + RELEASES_API_URL + ' \\');
-            out.push('  | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])")');
-            out.push('curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb"');
-            out.push('sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb"');
-            out.push('sudo kiosk-monitor ' + flags.join(' '));
+            out.push('curl -fsSLO ' + LATEST_DEB_URL);
+            out.push('sudo apt-get install -y ./kiosk-monitor-all.deb');
+            out.push('sudo kiosk-monitor ' + flags.join(' ') + ' --skip-apt');
           } else {
             out.push('curl -fsSL ' + RAW_INSTALL_URL + ' \\');
             out.push('  | sudo bash -s -- ' + flags.join(' '));
@@ -2700,10 +2976,8 @@
 
         if (method === 'deb') {
           out.push('# 1. Download & install the latest .deb release');
-          out.push('VER=$(curl -fsSL ' + RELEASES_API_URL + ' \\');
-          out.push('  | python3 -c "import sys,json; print(json.load(sys.stdin)[\'tag_name\'])")');
-          out.push('curl -fsSLO "' + RELEASES_DL_BASE + '/${VER}/kiosk-monitor-${VER}-all.deb"');
-          out.push('sudo apt-get install -y "./kiosk-monitor-${VER}-all.deb"');
+          out.push('curl -fsSLO ' + LATEST_DEB_URL);
+          out.push('sudo apt-get install -y ./kiosk-monitor-all.deb');
           out.push('');
           out.push('# 2. Write /etc/kiosk-monitor/kiosk-monitor.conf');
           out.push('sudo install -d -m 0755 /etc/kiosk-monitor');
@@ -2716,7 +2990,7 @@
           }
           out.push('');
           out.push('# 3. Enable & start the systemd watchdog');
-          out.push('sudo kiosk-monitor --install --no-interactive');
+          out.push('sudo kiosk-monitor --install --no-interactive --skip-apt');
         } else {
           out.push('# 1. Write /etc/kiosk-monitor/kiosk-monitor.conf');
           out.push('sudo install -d -m 0755 /etc/kiosk-monitor');
@@ -2746,16 +3020,12 @@
       function buildCloudInit(s) {
         var conf = buildConf(s);
         var frigateActive = isFrigateActive(s);
+        var secretPaths = [];
         var lines = [
           '#cloud-config',
           '# Raspberry Pi OS trixie (64-bit Desktop) — zero-SSH kiosk-monitor provisioning',
           '# Use in Raspberry Pi Imager (Customisation) or save to /boot/firmware/user-data',
-          'package_update: true',
-          'packages:',
-          '  - curl',
-          '  - wlrctl',
-          '  - whiptail',
-          '',
+          '# Replace "pi" below if you chose another desktop username in Raspberry Pi Imager',
           'write_files:',
           '  - path: /etc/kiosk-monitor/kiosk-monitor.conf',
           '    owner: root:root',
@@ -2766,9 +3036,10 @@
 
         if (frigateActive && s.frigateAuthEnabled) {
           var fPath = stripNewlines(s.frigateCredFile) || '/etc/kiosk-monitor/frigate.cred';
+          secretPaths.push(fPath);
           lines.push('  - path: ' + yamlSingleQuote(fPath));
-          lines.push('    owner: root:pi');
-          lines.push("    permissions: '0640'");
+          lines.push('    owner: root:root');
+          lines.push("    permissions: '0600'");
           lines.push('    content: |');
           lines.push('      FRIGATE_USER="kiosk"');
           lines.push('      FRIGATE_PASSWORD="CHANGE_ME"');
@@ -2776,18 +3047,30 @@
 
         if (s.mqttEnabled && stripNewlines(s.mqttHost) && stripNewlines(s.mqttPasswordFile)) {
           var mPath = stripNewlines(s.mqttPasswordFile);
+          secretPaths.push(mPath);
           lines.push('  - path: ' + yamlSingleQuote(mPath));
-          lines.push('    owner: root:pi');
-          lines.push("    permissions: '0640'");
+          lines.push('    owner: root:root');
+          lines.push("    permissions: '0600'");
           lines.push('    content: |');
           lines.push('      CHANGE_ME_MQTT_PASSWORD');
         }
 
+        if (s.alertEnabled && stripNewlines(s.alertUrl) && stripNewlines(s.alertAuthFile)) {
+          var aPath = stripNewlines(s.alertAuthFile);
+          secretPaths.push(aPath);
+          lines.push('  - path: ' + yamlSingleQuote(aPath));
+          lines.push('    owner: root:root');
+          lines.push("    permissions: '0600'");
+          lines.push('    content: |');
+          lines.push('      Authorization: Bearer CHANGE_ME');
+        }
+
         if (s.remoteEnabled && stripNewlines(s.remoteUrl) && stripNewlines(s.remoteAuthFile)) {
           var rPath = stripNewlines(s.remoteAuthFile);
+          secretPaths.push(rPath);
           lines.push('  - path: ' + yamlSingleQuote(rPath));
-          lines.push('    owner: root:pi');
-          lines.push("    permissions: '0640'");
+          lines.push('    owner: root:root');
+          lines.push("    permissions: '0600'");
           lines.push('    content: |');
           lines.push('      Authorization: Bearer CHANGE_ME');
         }
@@ -2795,7 +3078,15 @@
         lines.push('');
         lines.push('runcmd:');
         lines.push('  - raspi-config nonint do_boot_behaviour B4');
-        lines.push('  - [bash, -c, "curl -fsSL --retry 5 --retry-delay 5 ' + RAW_INSTALL_URL + ' | bash -s -- --install --no-interactive"]');
+        secretPaths.forEach(function (sp) {
+          lines.push('  - [chown, \'root:pi\', ' + yamlSingleQuote(sp) + ']');
+          lines.push('  - [chmod, \'0640\', ' + yamlSingleQuote(sp) + ']');
+        });
+        lines.push('  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "' + LATEST_DEB_URL + '"');
+        lines.push('  - apt-get update -qq');
+        lines.push('  - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb');
+        lines.push('  - rm -f /tmp/kiosk-monitor.deb');
+        lines.push('  - kiosk-monitor --install --gui-user pi --no-interactive --skip-apt');
 
         return lines.join('\n') + '\n';
       }
@@ -2870,6 +3161,14 @@
         mqttAllowCommands: document.getElementById('mqttAllowCommands'),
         mqttAllowNavigate: document.getElementById('mqttAllowNavigate'),
         mqttNavRow: document.getElementById('mqtt-nav-row'),
+        alertHead: document.getElementById('alert-head'),
+        alertEnabled: document.getElementById('alertEnabled'),
+        alertBody: document.getElementById('alert-body'),
+        alertUrl: document.getElementById('alertUrl'),
+        alertFormat: document.getElementById('alertFormat'),
+        alertCooldown: document.getElementById('alertCooldown'),
+        alertAuthFile: document.getElementById('alertAuthFile'),
+        alertHttpWarn: document.getElementById('alert-http-warn'),
         remoteHead: document.getElementById('remote-head'),
         remoteEnabled: document.getElementById('remoteEnabled'),
         remoteBody: document.getElementById('remote-body'),
@@ -2966,6 +3265,12 @@
         el.mqttAllowCommands.checked = !!state.mqttAllowCommands;
         el.mqttAllowNavigate.checked = !!state.mqttAllowNavigate;
 
+        el.alertEnabled.checked = !!state.alertEnabled;
+        el.alertUrl.value = state.alertUrl;
+        el.alertFormat.value = cleanAlertFormat(state.alertFormat);
+        el.alertCooldown.value = state.alertCooldown;
+        el.alertAuthFile.value = state.alertAuthFile;
+
         el.remoteEnabled.checked = !!state.remoteEnabled;
         el.remoteUrl.value = state.remoteUrl;
         el.remoteInterval.value = state.remoteInterval;
@@ -3004,6 +3309,10 @@
         el.mqttBody.classList.toggle('hidden', !state.mqttEnabled);
         el.mqttHead.classList.toggle('collapsed-head', !state.mqttEnabled);
         el.mqttNavRow.classList.toggle('hidden', !state.mqttAllowCommands);
+
+        el.alertBody.classList.toggle('hidden', !state.alertEnabled);
+        el.alertHead.classList.toggle('collapsed-head', !state.alertEnabled);
+        el.alertHttpWarn.classList.toggle('hidden', !(state.alertEnabled && /^http:\/\//i.test(stripNewlines(state.alertUrl))));
 
         el.remoteBody.classList.toggle('hidden', !state.remoteEnabled);
         el.remoteHead.classList.toggle('collapsed-head', !state.remoteEnabled);
@@ -3044,6 +3353,9 @@
         }
         if (state.mqttEnabled && stripNewlines(state.mqttHost)) {
           chips.push({ text: 'HA MQTT', cls: 'on' });
+        }
+        if (state.alertEnabled && stripNewlines(state.alertUrl)) {
+          chips.push({ text: 'Alerts (' + cleanAlertFormat(state.alertFormat) + ')', cls: 'on' });
         }
         if (state.remoteEnabled && stripNewlines(state.remoteUrl)) {
           chips.push({ text: 'Fleet Sync', cls: 'cy' });
@@ -3164,6 +3476,11 @@
       bindInput(el.mqttPasswordFile, 'mqttPasswordFile', false);
       bindInput(el.mqttAllowCommands, 'mqttAllowCommands', true);
       bindInput(el.mqttAllowNavigate, 'mqttAllowNavigate', true);
+      bindInput(el.alertEnabled, 'alertEnabled', true);
+      bindInput(el.alertUrl, 'alertUrl', false);
+      bindInput(el.alertFormat, 'alertFormat', false);
+      bindInput(el.alertCooldown, 'alertCooldown', false);
+      bindInput(el.alertAuthFile, 'alertAuthFile', false);
       bindInput(el.remoteEnabled, 'remoteEnabled', true);
       bindInput(el.remoteUrl, 'remoteUrl', false);
       bindInput(el.remoteInterval, 'remoteInterval', false);

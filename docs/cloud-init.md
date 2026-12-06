@@ -29,25 +29,25 @@ First boot typically takes 60–120 seconds while `cloud-init` installs `kiosk-m
 
 ---
 
-## Installing from a pinned `.deb` vs. latest `main`
+## Installing from a `.deb` release vs. latest `main`
 
 Every `runcmd` block below works with either installation method:
 
-### Option A: Pinned `.deb` release package (recommended for fleets)
+### Option A: `.deb` release package (recommended for fleets)
 
-Installs `/usr/local/bin/kiosk-monitor`, `/etc/bash_completion.d/kiosk-monitor`, `/etc/kiosk-monitor/kiosk-monitor.conf.sample`, and `man kiosk-monitor` via `apt-get`, automatically resolving helper packages (`wlrctl`, `whiptail`, etc.) and pinning an exact version across every Pi:
+Installs `/usr/local/bin/kiosk-monitor`, `/etc/bash_completion.d/kiosk-monitor`, `/etc/kiosk-monitor/kiosk-monitor.conf.sample`, and `man kiosk-monitor` via `apt-get`, automatically resolving helper packages (`wlrctl`, `whiptail`, etc.) from the stable versionless latest release URL:
 
 ```yaml
 runcmd:
   - raspi-config nonint do_boot_behaviour B4
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb
   - kiosk-monitor --install --gui-user pi --no-interactive --skip-apt
 ```
 
-*(Replace `v6.16.0` with the target release tag from [GitHub Releases](https://github.com/extremeshok/kiosk-monitor/releases).)*
+*(To pin an exact release across a fleet instead of tracking the latest release, substitute a specific `vX.Y.Z` tag URL from [GitHub Releases](https://github.com/extremeshok/kiosk-monitor/releases), e.g. `https://github.com/extremeshok/kiosk-monitor/releases/download/v6.18.0/kiosk-monitor-v6.18.0-all.deb`, and verify it against `SHA256SUMS`.)*
 
 ### Option B: Upstream installer (tracks latest `main`)
 
@@ -88,7 +88,7 @@ write_files:
 
 runcmd:
   - raspi-config nonint do_boot_behaviour B4
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb
@@ -130,7 +130,7 @@ runcmd:
   - raspi-config nonint do_boot_behaviour B4
   - chown root:pi /etc/kiosk-monitor/frigate.cred
   - chmod 0640 /etc/kiosk-monitor/frigate.cred
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb
@@ -166,7 +166,7 @@ write_files:
 
 runcmd:
   - raspi-config nonint do_boot_behaviour B4
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb
@@ -208,7 +208,7 @@ runcmd:
   - raspi-config nonint do_boot_behaviour B4
   - chown root:pi /etc/kiosk-monitor/kiosk-monitor.conf
   - chmod 0640 /etc/kiosk-monitor/kiosk-monitor.conf
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb
@@ -258,7 +258,7 @@ runcmd:
   - raspi-config nonint do_boot_behaviour B4
   - chown root:pi /etc/kiosk-monitor/remote.auth
   - chmod 0640 /etc/kiosk-monitor/remote.auth
-  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/download/v6.16.0/kiosk-monitor-v6.16.0-all.deb"
+  - curl -fsSL --retry 5 --retry-delay 5 -o /tmp/kiosk-monitor.deb "https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb"
   - apt-get update -qq
   - DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kiosk-monitor.deb
   - rm -f /tmp/kiosk-monitor.deb

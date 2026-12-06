@@ -25,6 +25,30 @@ kiosk-monitor \- Chromium/VLC dual-display kiosk watchdog for Raspberry Pi
 .B \-\-doctor
 .br
 .B kiosk-monitor
+.B \-\-display
+.BR on | off
+.br
+.B kiosk-monitor
+.B \-\-next
+.RB [ 1 | 2 | all ]
+.br
+.B kiosk-monitor
+.B \-\-navigate
+.RB [ 1 | 2 ]
+.I URL
+.RB [ \-\-duration
+.IR SEC ]
+.br
+.B kiosk-monitor
+.B \-\-screenshot
+.RB [ 1 | 2 ]
+.RB [ \-o
+.IR PATH
+|
+.B \-\-output
+.IR PATH ]
+.br
+.B kiosk-monitor
 .B \-\-discover-streams
 .I URL
 .RI [ OPTIONS ]
@@ -78,6 +102,13 @@ safe pull-based remote fleet configuration overlays
 .RB ( REMOTE_CONFIG_URL ),
 Home Assistant MQTT Auto-Discovery and remote control
 .RB ( MQTT_HOST ),
+direct CLI remote control and live output screenshots
+.RB ( \-\-display ,
+.BR \-\-next ,
+.BR \-\-navigate ,
+.BR \-\-screenshot ),
+asynchronous fault alert webhooks
+.RB ( ALERT_WEBHOOK_URL ),
 scheduled daily recycles and overnight display blanking
 .RB ( wlopm
 / DPMS), Frigate NVR Birdseye helpers (automatic JSMpeg MSE-freeze bypass,
@@ -175,7 +206,8 @@ for Frigate Birdseye MSE-freeze mitigation.
 Open the interactive
 .BR whiptail (1)
 TUI for managing quick-start presets, display instances, playlists, Frigate
-options, remote fleet config sync, schedules, diagnostics, and the systemd
+options, Home Assistant MQTT, alert webhooks, remote fleet config sync,
+schedules, diagnostics, and the systemd
 service.
 Equivalent to running
 .B kiosk-monitor
@@ -190,7 +222,8 @@ as the desktop user.
 .B \-\-status \fR[\fB\-\-json\fR]
 Display configured instances, live runtime health verdicts from
 .IR /dev/shm/kiosk-monitor.state ,
-process RSS memory, active playlist slide, remote config sync status, and
+process RSS memory, active playlist slide, remote config sync status, MQTT
+and alert webhook settings, and
 systemd service state.
 Pass
 .B \-\-json
@@ -204,8 +237,58 @@ required binaries, Chromium/VLC availability, desktop session and outputs,
 .B labwc
 .I rc.xml
 integrity, playlist intervals, remote config reachability and auth-file
+permissions, MQTT broker reachability, alert webhook URL and auth-file
 permissions, Frigate API/auth/strategy checks, and VLC RTSP stream probing.
 Exits 0 when zero errors are found and non-zero otherwise.
+.TP
+.B \-\-display \fBon\fR|\fBoff\fR
+Toggle display power immediately.
+When the watchdog daemon is running, queues
+.B display_on
+or
+.B display_off
+into the
+.B 0600
+local command queue and sends
+.B SIGUSR1
+so the watchdog updates its manual override state and invokes
+.BR wlopm (1)
+or X11 DPMS in under a second without fighting scheduled checks.
+When the watchdog is not running, falls back to invoking
+.BR wlopm (1)
+or
+.BR xset (1)
+directly as the desktop user.
+.TP
+.B \-\-next \fR[\fB1\fR|\fB2\fR|\fBall\fR]
+Advance the active Chromium playlist on display 1 (default), display 2, or all
+configured displays immediately via the running watchdog and loopback CDP.
+Exits non-zero if the watchdog daemon is not running.
+.TP
+.B \-\-navigate \fR[\fB1\fR|\fB2\fR] \fIURL\fR \fR[\fB\-\-duration \fISEC\fR]
+Navigate an active Chromium display (default: 1) to an
+.B http://
+or
+.B https://
+URL via loopback CDP.
+Passing a positive
+.B \-\-duration
+(1..86400 seconds) displays a temporary popup and automatically returns to the
+previous URL when the timer expires.
+Unsafe URLs and non-HTTP(S) schemes are rejected.
+Exits non-zero if the watchdog daemon is not running.
+.TP
+.B \-\-screenshot \fR[\fB1\fR|\fB2\fR] \fR[\fB\-o \fIPATH\fR | \fB\-\-output \fIPATH\fR]
+Capture a live PNG screenshot of the connected output for display 1 (default)
+or display 2 using
+.BR grim (1)
+on Wayland or
+.BR import (1) / maim (1)
+on X11.
+Writes atomically via a
+.B 0600
+temporary file and prints the saved path (default:
+.IR /tmp/kiosk-monitor-screen-<id>.png ).
 .TP
 .B \-\-discover-streams \fIURL\fR \fR[\fIOPTIONS\fR]
 Probe a Frigate, standalone go2rtc, MediaMTX, Viseron, or UniFi Protect server
@@ -387,6 +470,27 @@ Exposes per-display status and memory sensors, a display power switch
 / DPMS), restart and next-slide buttons, and timed
 .B cmd/navigate
 popups over loopback CDP.
+.TP
+.B ALERT_WEBHOOK_URL\fR, \fBALERT_WEBHOOK_FORMAT\fR, \fBALERT_WEBHOOK_AUTH_FILE\fR, \fBALERT_COOLDOWN\fR, \fBALERT_WEBHOOK_ALLOW_INSECURE_HTTP
+Optional local-only asynchronous fault alert webhooks (disabled when
+.B ALERT_WEBHOOK_URL
+is blank; all 5
+.B ALERT_*
+keys are hard-denied in remote config overlays and never inherit
+.BR IGNORE_TLS_ERRORS ).
+Supports
+.BR auto ,
+.BR json ,
+.BR ntfy ,
+.BR discord ,
+and
+.B slack
+payload formats, per-instance/event cooldown rate limiting (default 900s),
+and
+.B 0600
+auth header files passed over stdin with redirects disabled.
+Fires on restart-storm backoff, OOM restarts, sustained output disconnects,
+dead RTSP / no-window restarts, and pixel-freeze restarts.
 .SH FILES
 .TP
 .I /usr/local/bin/kiosk-monitor
@@ -438,9 +542,12 @@ Standard trigger:
 .BR "sudo systemctl reload kiosk-monitor" .
 .TP
 .B SIGUSR1
-Interrupts the watchdog sleep immediately to drain queued MQTT commands
-(display power toggles, per-display restarts, playlist advances, and timed
-loopback CDP navigation) with sub-second latency.
+Interrupts the watchdog sleep immediately to drain queued MQTT and local CLI
+commands
+.RB ( \-\-display ,
+.BR \-\-next ,
+.BR \-\-navigate ,
+and per-display restarts) with sub-second latency.
 .TP
 .B SIGTERM\fR, \fBSIGINT
 Stops all supervised Chromium and VLC instances cleanly and exits with status
@@ -458,8 +565,12 @@ General runtime, configuration, permission, or
 audit failure.
 .TP
 .B 2
-Invalid command-line option supplied to
-.B \-\-status
+Invalid command-line option or argument supplied to
+.BR \-\-status ,
+.BR \-\-display ,
+.BR \-\-next ,
+.BR \-\-navigate ,
+.BR \-\-screenshot ,
 or
 .BR \-\-discover-streams .
 .SH EXAMPLES
@@ -498,6 +609,17 @@ Inspect live kiosk health in JSON format or run full environment diagnostics:
 .RS
 kiosk-monitor \-\-status \-\-json
 sudo kiosk-monitor \-\-doctor
+.RE
+.fi
+.PP
+Control displays, trigger a 60-second camera popup, or capture a live PNG
+screenshot:
+.PP
+.nf
+.RS
+sudo kiosk-monitor \-\-display off
+sudo kiosk-monitor \-\-navigate 1 https://frigate.local:5000/#front_door \-\-duration 60
+sudo kiosk-monitor \-\-screenshot 1 \-o /tmp/kiosk-live.png
 .RE
 .fi
 .PP

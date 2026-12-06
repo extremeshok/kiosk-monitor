@@ -215,6 +215,17 @@ MQTT_ALLOW_COMMANDS=true              # false = read-only telemetry sensors (ign
 MQTT_ALLOW_NAVIGATE=true              # false = disables remote cmd/navigate while keeping display/restart/next
 MQTT_NAVIGATE_ALLOWED_HOSTS=""        # optional comma-separated host allowlist (e.g. "frigate.local,192.168.1.50")
 
+# ---- Alert webhooks (local-only; async fault notifications) --------------
+# Sends non-blocking alerts on high-signal faults (restart-storm backoff, OOM
+# restart, sustained HDMI disconnect, dead RTSP / no-window, pixel freeze).
+# All 5 ALERT_* keys are local-only (hard-denied in remote config overlays)
+# and never inherit IGNORE_TLS_ERRORS.
+ALERT_WEBHOOK_URL=""                  # HTTPS webhook URL (ntfy, Discord, Slack, or generic JSON; blank = disabled)
+ALERT_WEBHOOK_FORMAT="auto"           # auto | json | ntfy | discord | slack
+ALERT_WEBHOOK_AUTH_FILE=""            # optional 0600 file with HTTP header lines (passed via curl -K -; disables redirects)
+ALERT_COOLDOWN=900                    # minimum seconds between alerts per (instance, event) key (0 = no cooldown)
+ALERT_WEBHOOK_ALLOW_INSECURE_HTTP=false # true = allow plain http:// webhook URL (default: HTTPS-only)
+
 # ---- Logging & Paths -----------------------------------------------------
 DEBUG=false
 LOG_MAX_BYTES=2097152           # copy-truncate /dev/shm/kiosk.log (and VLC logs) above N bytes

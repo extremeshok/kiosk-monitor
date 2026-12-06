@@ -26,6 +26,10 @@
 #        kiosk-monitor --logs          [options]
 #        kiosk-monitor --status        [--json]
 #        kiosk-monitor --doctor
+#        kiosk-monitor --display       on|off
+#        kiosk-monitor --next          [1|2|all]
+#        kiosk-monitor --navigate      [1|2] URL [--duration SEC]
+#        kiosk-monitor --screenshot    [1|2] [-o PATH]
 #        kiosk-monitor --discover-streams URL [--rtsp-port N] [--user U] [--password P] [--api-key K] [--api-key-file F] [--insecure]
 #        kiosk-monitor --help | --version
 #   Global option: --config PATH (valid with any subcommand)
@@ -33,7 +37,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.17.0"
+SCRIPT_VERSION="6.18.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -353,6 +357,13 @@ MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}"
 MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}"
 MQTT_NAVIGATE_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
 
+# Alert webhooks (local-only; disabled by default)
+ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
+ALERT_WEBHOOK_FORMAT="${ALERT_WEBHOOK_FORMAT:-auto}"
+ALERT_WEBHOOK_AUTH_FILE="${ALERT_WEBHOOK_AUTH_FILE:-}"
+ALERT_COOLDOWN="${ALERT_COOLDOWN:-900}"
+ALERT_WEBHOOK_ALLOW_INSECURE_HTTP="${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}"
+
 # Tracks explicit "None"/"Default" opt-outs across repeated smart-default passes
 # so prepare_runtime_state stays idempotent without clobbering user opt-outs.
 _FRIGATE_DARK_EXPLICIT_NONE="no"
@@ -483,6 +494,11 @@ reset_config_defaults() {
   MQTT_ALLOW_COMMANDS="true"
   MQTT_ALLOW_NAVIGATE="true"
   MQTT_NAVIGATE_ALLOWED_HOSTS=""
+  ALERT_WEBHOOK_URL=""
+  ALERT_WEBHOOK_FORMAT="auto"
+  ALERT_WEBHOOK_AUTH_FILE=""
+  ALERT_COOLDOWN=900
+  ALERT_WEBHOOK_ALLOW_INSECURE_HTTP="false"
   LOCAL_BASE_MODE=""
   LOCAL_BASE_MODE2=""
 }
@@ -887,7 +903,8 @@ normalize_config_values() {
   for _var in MODE MODE2 VLC_LOOP VLC_NO_AUDIO PROFILE_TMPFS PROFILE_SYNC_BACK PROFILE_TMPFS_PURGE \
               FRIGATE_BIRDSEYE_AUTO_FILL FRIGATE_HIDE_CHROME IGNORE_TLS_ERRORS DEVTOOLS_AUTO_OPEN WAIT_FOR_URL \
               HEALTH_ACCEPT_AUTH_REQUIRED REMOTE_CONFIG_ALLOW_INSECURE_HTTP \
-              MQTT_TLS MQTT_TLS_INSECURE MQTT_ALLOW_COMMANDS MQTT_ALLOW_NAVIGATE; do
+              MQTT_TLS MQTT_TLS_INSECURE MQTT_ALLOW_COMMANDS MQTT_ALLOW_NAVIGATE \
+              ALERT_WEBHOOK_ALLOW_INSECURE_HTTP; do
     val="${!_var:-}"
     val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
     printf -v "$_var" '%s' "$val"
@@ -898,6 +915,15 @@ normalize_config_values() {
   case "${MQTT_TLS_INSECURE:-false}" in true|false) ;; *) MQTT_TLS_INSECURE="false" ;; esac
   case "${MQTT_ALLOW_COMMANDS:-true}" in true|false) ;; *) MQTT_ALLOW_COMMANDS="true" ;; esac
   case "${MQTT_ALLOW_NAVIGATE:-true}" in true|false) ;; *) MQTT_ALLOW_NAVIGATE="true" ;; esac
+  case "${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}" in true|false) ;; *) ALERT_WEBHOOK_ALLOW_INSECURE_HTTP="false" ;; esac
+  ALERT_WEBHOOK_FORMAT=$(printf '%s' "${ALERT_WEBHOOK_FORMAT:-auto}" | tr '[:upper:]' '[:lower:]')
+  case "$ALERT_WEBHOOK_FORMAT" in
+    auto|json|ntfy|discord|slack) ;;
+    *)
+      echo "Warning: invalid ALERT_WEBHOOK_FORMAT='${ALERT_WEBHOOK_FORMAT}' (expected auto|json|ntfy|discord|slack; falling back to auto)" >&2
+      ALERT_WEBHOOK_FORMAT="auto"
+      ;;
+  esac
 
   for _var in CHROME_VIA_JSMPEG HEALTH_RTSP VLC_RTSP_HARDENING WAYLAND_CURSOR_ROUTING WAYLAND_PLACEMENT_VERIFY; do
     _normalize_tristate_var "$_var"
@@ -985,6 +1011,7 @@ normalize_config_values() {
   _sanitize_uint_var URL_ROTATE_INTERVAL             0 0
   _sanitize_uint_var URL_ROTATE_INTERVAL_2           0 0
   _sanitize_uint_var REMOTE_CONFIG_INTERVAL          0 300
+  _sanitize_uint_var ALERT_COOLDOWN                  0 900
   if [ "$REMOTE_CONFIG_INTERVAL" -gt 0 ] && [ "$REMOTE_CONFIG_INTERVAL" -lt 60 ]; then
     echo "Warning: REMOTE_CONFIG_INTERVAL='${REMOTE_CONFIG_INTERVAL}' is below minimum 60s; clamping to 60" >&2
     REMOTE_CONFIG_INTERVAL=60
@@ -1071,11 +1098,16 @@ MQTT_BRIDGE_PID=""
 MQTT_BRIDGE_PID_FILE=""
 MQTT_BRIDGE_CFG=""
 MQTT_CMD_FILE=""
+CLI_CMD_FILE=""
 _MQTT_WAKE=0
+_CLI_DRAINED_COUNT=0
 _SLEEP_PID=""
 _DISPLAY_MANUAL_STATE=""
 _DISPLAY_SCHED_PREV=""
+_ALERT_LAST_PID=""
 RESOLVED_LAUNCH_URL=""
+declare -A ALERT_LAST_SENT=()
+declare -A _INSTANCE_CLI_CDP=()
 declare -A OUTPUT_GEOMETRY=()
 OUTPUTS_NAMES=()
 
@@ -2837,8 +2869,9 @@ build_chrome_flags() {
     fi
     _flags_dst+=( "--remote-debugging-port=$cdp_port" "--remote-allow-origins=*" )
   elif { declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; } \
-       || { [ -n "${MQTT_HOST:-}" ] && [ "${MQTT_ALLOW_COMMANDS:-true}" = "true" ] && [ "${MQTT_ALLOW_NAVIGATE:-true}" = "true" ]; }; then
-    # Internal localhost-only CDP for playlist / MQTT navigation. Omit
+       || { [ -n "${MQTT_HOST:-}" ] && [ "${MQTT_ALLOW_COMMANDS:-true}" = "true" ] && [ "${MQTT_ALLOW_NAVIGATE:-true}" = "true" ]; } \
+       || { declare -p _INSTANCE_CLI_CDP >/dev/null 2>&1 && [ "${_INSTANCE_CLI_CDP[$id]:-no}" = "yes" ]; }; then
+    # Internal localhost-only CDP for playlist / MQTT / CLI navigation. Omit
     # --remote-allow-origins=* so browser JS cannot hijack CDP; our Python
     # stdlib client sends no Origin header and connects locally via
     # $profile_root/DevToolsActivePort.
@@ -3856,6 +3889,8 @@ no_window_watchdog_step() {
   log_instance "$id" "no window mapped on any output (${INSTANCE_NO_WINDOW_COUNT[$id]}/${WAYLAND_NO_WINDOW_TICKS:-4}) — output '${INSTANCE_OUTPUT[$id]:-?}' is showing the desktop"
   if [ "${INSTANCE_NO_WINDOW_COUNT[$id]}" -ge "${WAYLAND_NO_WINDOW_TICKS:-4}" ]; then
     log_instance "$id" "still no window — stream dead or player wedged; restarting"
+    declare -F _send_alert_webhook >/dev/null 2>&1 \
+      && _send_alert_webhook "$id" "no_window" "No window mapped on output '${INSTANCE_OUTPUT[$id]:-?}' for ${WAYLAND_NO_WINDOW_TICKS:-4} consecutive checks — restarting" || true
     INSTANCE_NO_WINDOW_COUNT[$id]=0
     record_restart_instance "$id"
     return 1
@@ -4040,6 +4075,7 @@ write_runtime_state() {
   tmp="${STATE_FILE}.tmp.$$"
   {
     printf 'STATE_TIME=%s\n' "$(date +%s)"
+    printf 'STATE_PID=%s\n' "$$"
     printf 'STATE_VERSION=%s\n' "$SCRIPT_VERSION"
     printf 'STATE_IDS=%s\n' "${INSTANCES[*]}"
     remote_u=""
@@ -4429,6 +4465,8 @@ record_restart_instance() {
     # Non-blocking per-instance backoff so one flapping display never stalls
     # the other display, STATE_FILE updates, or SIGHUP reload handling.
     log_instance "$id" "Too many restarts ($count in ${RESTART_WINDOW}s) — backing off 5 minutes"
+    declare -F _send_alert_webhook >/dev/null 2>&1 \
+      && _send_alert_webhook "$id" "backoff" "Too many restarts ($count in ${RESTART_WINDOW}s) — backing off 5 minutes" || true
     INSTANCE_BACKOFF_UNTIL[$id]=$((now + 300))
     INSTANCE_RESTART_LOG[$id]=""
     return 0
@@ -5331,6 +5369,11 @@ EOF
     emit_config_line MQTT_ALLOW_COMMANDS "${MQTT_ALLOW_COMMANDS:-true}"
     emit_config_line MQTT_ALLOW_NAVIGATE "${MQTT_ALLOW_NAVIGATE:-true}"
     emit_config_line MQTT_NAVIGATE_ALLOWED_HOSTS "${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
+    emit_config_line ALERT_WEBHOOK_URL "${ALERT_WEBHOOK_URL:-}"
+    emit_config_line ALERT_WEBHOOK_FORMAT "${ALERT_WEBHOOK_FORMAT:-auto}"
+    emit_config_line ALERT_WEBHOOK_AUTH_FILE "${ALERT_WEBHOOK_AUTH_FILE:-}"
+    emit_config_line ALERT_COOLDOWN "${ALERT_COOLDOWN:-900}"
+    emit_config_line ALERT_WEBHOOK_ALLOW_INSECURE_HTTP "${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}"
     emit_config_line LOCK_FILE "${LOCK_FILE:-/var/lock/kiosk-monitor.lock}"
     emit_config_line STATE_FILE "${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
     emit_config_line INSTALL_DIR "${INSTALL_DIR:-/usr/local/bin}"
@@ -5960,6 +6003,8 @@ TUI_MQTT_HOST=""; TUI_MQTT_PORT=""; TUI_MQTT_TLS=""; TUI_MQTT_TLS_INSECURE=""
 TUI_MQTT_USER=""; TUI_MQTT_PASSWORD=""; TUI_MQTT_PASSWORD_FILE=""
 TUI_MQTT_TOPIC_PREFIX=""; TUI_MQTT_DISCOVERY_PREFIX=""; TUI_MQTT_NODE_ID=""
 TUI_MQTT_ALLOW_COMMANDS=""; TUI_MQTT_ALLOW_NAVIGATE=""; TUI_MQTT_ALLOWED_HOSTS=""
+TUI_ALERT_URL=""; TUI_ALERT_FORMAT=""; TUI_ALERT_AUTH_FILE=""
+TUI_ALERT_COOLDOWN=""; TUI_ALERT_ALLOW_HTTP=""
 TUI_DIRTY="no"
 declare -a TUI_OUTPUT_TAGS=()
 
@@ -6030,6 +6075,11 @@ _tui_load_config() {
   TUI_MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}"
   TUI_MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}"
   TUI_MQTT_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}"
+  TUI_ALERT_URL="${ALERT_WEBHOOK_URL:-}"
+  TUI_ALERT_FORMAT="${ALERT_WEBHOOK_FORMAT:-auto}"
+  TUI_ALERT_AUTH_FILE="${ALERT_WEBHOOK_AUTH_FILE:-}"
+  TUI_ALERT_COOLDOWN="${ALERT_COOLDOWN:-900}"
+  TUI_ALERT_ALLOW_HTTP="${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}"
   TUI_DIRTY="no"
 }
 
@@ -6435,6 +6485,11 @@ _tui_write_all() {
   set_or_append_conf_value MQTT_ALLOW_COMMANDS         "$TUI_MQTT_ALLOW_COMMANDS"  "$cf"
   set_or_append_conf_value MQTT_ALLOW_NAVIGATE         "$TUI_MQTT_ALLOW_NAVIGATE"  "$cf"
   set_or_append_conf_value MQTT_NAVIGATE_ALLOWED_HOSTS "$TUI_MQTT_ALLOWED_HOSTS"   "$cf"
+  set_or_append_conf_value ALERT_WEBHOOK_URL           "$TUI_ALERT_URL"            "$cf"
+  set_or_append_conf_value ALERT_WEBHOOK_FORMAT        "$TUI_ALERT_FORMAT"         "$cf"
+  set_or_append_conf_value ALERT_WEBHOOK_AUTH_FILE     "$TUI_ALERT_AUTH_FILE"      "$cf"
+  set_or_append_conf_value ALERT_COOLDOWN              "$TUI_ALERT_COOLDOWN"       "$cf"
+  set_or_append_conf_value ALERT_WEBHOOK_ALLOW_INSECURE_HTTP "$TUI_ALERT_ALLOW_HTTP" "$cf"
   set_or_append_conf_value MIN_UPTIME_BEFORE_START     "$TUI_MIN_UPTIME"           "$cf"
   set_or_append_conf_value GUI_SESSION_WAIT_TIMEOUT    "$TUI_SESSION_WAIT"         "$cf"
   set_or_append_conf_value WAYLAND_READY_TIMEOUT       "$TUI_WAYLAND_WAIT"         "$cf"
@@ -6903,6 +6958,35 @@ _tui_edit_mqtt() {
   done
 }
 
+_tui_edit_alerts() {
+  while true; do
+    local choice v
+    choice=$(_wt_menu "Alerts (Webhook)" \
+      "Async fault alerts (backoff, OOM, output disconnect, dead RTSP, freeze) — HTTPS-only by default." 17 78 7 \
+      "url"      "Webhook URL (blank=off): $(_tui_preview_value "$(_redact_url_credentials "$TUI_ALERT_URL")" disabled)" \
+      "format"   "Payload format: ${TUI_ALERT_FORMAT:-auto}" \
+      "authfile" "Auth header file (0600): $(_tui_preview_value "$TUI_ALERT_AUTH_FILE" none)" \
+      "cooldown" "Cooldown per event (s, 0=off): ${TUI_ALERT_COOLDOWN:-900}" \
+      "http"     "Allow insecure HTTP: ${TUI_ALERT_ALLOW_HTTP:-false}" \
+      "back"     "Return to the main menu") || return 0
+    case "$choice" in
+      url)      v=$(_wt_input "Alert webhook URL" "HTTPS webhook URL (ntfy, Discord, Slack, or generic JSON; blank disables alerts):" "$TUI_ALERT_URL") || continue; TUI_ALERT_URL="$v"; TUI_DIRTY="yes" ;;
+      format)
+        v=$(_wt_menu "Alert payload format" "Choose webhook payload format:" 14 66 5 \
+          "auto"    "Auto-detect from URL (ntfy / Discord / Slack / JSON)" \
+          "json"    "Generic JSON object" \
+          "ntfy"    "ntfy plain text + Title/Priority/Tags headers" \
+          "discord" "Discord webhook JSON (content)" \
+          "slack"   "Slack incoming webhook JSON (text)") || continue
+        TUI_ALERT_FORMAT="$v"; TUI_DIRTY="yes" ;;
+      authfile) v=$(_wt_input "Alert auth header file" "Path to 0600 file containing HTTP header lines (e.g. Authorization: Bearer ...):" "$TUI_ALERT_AUTH_FILE") || continue; TUI_ALERT_AUTH_FILE="$v"; TUI_DIRTY="yes" ;;
+      cooldown) v=$(_wt_input "Alert cooldown" "Minimum seconds between repeated alerts for the same (instance, event) key (0 = no cooldown):" "${TUI_ALERT_COOLDOWN:-900}") || continue; TUI_ALERT_COOLDOWN="$v"; TUI_DIRTY="yes" ;;
+      http)     TUI_ALERT_ALLOW_HTTP=$(_tui_bool_toggle "${TUI_ALERT_ALLOW_HTTP:-false}"); TUI_DIRTY="yes" ;;
+      back)     return 0 ;;
+    esac
+  done
+}
+
 _tui_presets_menu() {
   local choice
   choice=$(_wt_menu "Quick-Start Presets" \
@@ -7111,7 +7195,7 @@ _tui_presets_menu() {
 }
 
 _tui_main_menu() {
-  local inst1_label inst2_label frig_label adv_label svc_label rem_label mqtt_label
+  local inst1_label inst2_label frig_label adv_label svc_label rem_label mqtt_label alert_label
   while true; do
     inst1_label="$TUI_MODE @ $(_tui_preview_value "$TUI_OUTPUT" auto) → $(_tui_preview_value "$(_redact_url_credentials "$TUI_URL")" not-set)"
     if [ -n "$TUI_URL_LIST" ] && [ "${TUI_URL_ROTATE_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
@@ -7126,9 +7210,15 @@ _tui_main_menu() {
     adv_label="interval=${TUI_HEALTH_INTERVAL}s, stall=${TUI_STALL_RETRIES}/${TUI_VLC_STALL_RETRIES}"
     rem_label=$(_tui_preview_value "$(_redact_url_credentials "$TUI_REMOTE_CONFIG_URL")" disabled)
     if [ -n "$TUI_MQTT_HOST" ]; then
-      mqtt_label="${TUI_MQTT_HOST}:${TUI_MQTT_PORT:-1883}$([ "${TUI_MQTT_TLS:-false}" = "true" ] && echo " TLS")"
+      mqtt_label="${TUI_MQTT_HOST}:${TUI_MQTT_PORT:-1883}"
+      [ "${TUI_MQTT_TLS:-false}" = "true" ] && mqtt_label+=" TLS"
     else
       mqtt_label="disabled"
+    fi
+    if [ -n "$TUI_ALERT_URL" ]; then
+      alert_label="${TUI_ALERT_FORMAT:-auto} → $(_redact_url_credentials "$TUI_ALERT_URL")"
+    else
+      alert_label="disabled"
     fi
     svc_label=$(_tui_service_state_label)
 
@@ -7136,12 +7226,13 @@ _tui_main_menu() {
     [ "$TUI_DIRTY" = "yes" ] && dirty_marker=" *"
     local choice
     choice=$(_wt_menu "kiosk-monitor ${SCRIPT_VERSION}${dirty_marker}" \
-      "Main menu — pick an area to edit, or save and apply." 25 80 17 \
+      "Main menu — pick an area to edit, or save and apply." 26 80 18 \
       "presets"    "Quick-Start Presets (NVR / Dashboard / Signage / Fleet)" \
       "instance1"  "Instance 1:  $inst1_label" \
       "instance2"  "Instance 2:  $inst2_label" \
       "frigate"    "Frigate helper:  $frig_label" \
       "mqtt"       "Home Assistant / MQTT:  $mqtt_label" \
+      "alerts"     "Alerts (Webhook):  $alert_label" \
       "timing"     "Timing & restart thresholds:  $adv_label" \
       "profile"    "Profile / logging / VLC options" \
       "remote"     "Remote config sync:  $rem_label" \
@@ -7159,6 +7250,7 @@ _tui_main_menu() {
       instance2) _tui_edit_instance2 ;;
       frigate)   _tui_edit_frigate ;;
       mqtt)      _tui_edit_mqtt ;;
+      alerts)    _tui_edit_alerts ;;
       timing)    _tui_edit_timing ;;
       profile)   _tui_edit_profile_logs ;;
       remote)    _tui_edit_remote_config ;;
@@ -7247,12 +7339,13 @@ status_self() {
       fi
     fi
     local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
-    local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url eff_mqtt_node
+    local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url safe_alert_url eff_mqtt_node
     safe_u1=$(_redact_url_credentials "${URL:-}")
     safe_u2=$(_redact_url_credentials "${URL2:-}")
     safe_ul1=$(_redact_url_list "${URL_LIST:-}")
     safe_ul2=$(_redact_url_list "${URL_LIST_2:-}")
     safe_rc_url=$(_redact_url_credentials "${REMOTE_CONFIG_URL:-}")
+    safe_alert_url=$(_redact_url_credentials "${ALERT_WEBHOOK_URL:-}")
     eff_mqtt_node=$(_mqtt_effective_node_id)
     KM_VERSION="$SCRIPT_VERSION" \
     KM_CONFIG="$CONFIG_FILE" \
@@ -7299,6 +7392,10 @@ status_self() {
     KM_MQTT_ALLOW_COMMANDS="${MQTT_ALLOW_COMMANDS:-true}" \
     KM_MQTT_ALLOW_NAVIGATE="${MQTT_ALLOW_NAVIGATE:-true}" \
     KM_MQTT_ALLOWED_HOSTS="${MQTT_NAVIGATE_ALLOWED_HOSTS:-}" \
+    KM_ALERT_URL="$safe_alert_url" \
+    KM_ALERT_FORMAT="${ALERT_WEBHOOK_FORMAT:-auto}" \
+    KM_ALERT_COOLDOWN="${ALERT_COOLDOWN:-900}" \
+    KM_ALERT_INSECURE_HTTP="${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}" \
     python3 - <<'PY'
 import json, os, time
 
@@ -7375,6 +7472,7 @@ rc_last_sync = _int_or_zero(state.get("STATE_REMOTE_LAST_SYNC", "0"))
 mqtt_host = e.get("KM_MQTT_HOST", "")
 mqtt_allowed = [h.strip() for h in e.get("KM_MQTT_ALLOWED_HOSTS", "").split(",") if h.strip()]
 mqtt_bridge_running = (not stale) and (state.get("STATE_MQTT_BRIDGE_RUNNING") == "true")
+alert_url = e.get("KM_ALERT_URL", "")
 out_obj = {
     "version": e.get("KM_VERSION", ""),
     "config_file": e.get("KM_CONFIG", ""),
@@ -7431,6 +7529,13 @@ out_obj = {
         "navigate_allowed_hosts": mqtt_allowed or None,
         "bridge_running": mqtt_bridge_running,
     },
+    "alerts": {
+        "enabled": bool(alert_url),
+        "url": alert_url or None,
+        "format": e.get("KM_ALERT_FORMAT", "auto"),
+        "cooldown": _int_or_zero(e.get("KM_ALERT_COOLDOWN", "900")),
+        "allow_insecure_http": e.get("KM_ALERT_INSECURE_HTTP") == "true",
+    },
     "runtime_snapshot": {
         "path": sf,
         "present": bool(state),
@@ -7444,12 +7549,13 @@ PY
     return 0
   fi
 
-  local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url
+  local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url safe_alert_url
   safe_u1=$(_redact_url_credentials "${URL:-}")
   safe_u2=$(_redact_url_credentials "${URL2:-}")
   safe_ul1=$(_redact_url_list "${URL_LIST:-}")
   safe_ul2=$(_redact_url_list "${URL_LIST_2:-}")
   safe_rc_url=$(_redact_url_credentials "${REMOTE_CONFIG_URL:-}")
+  safe_alert_url=$(_redact_url_credentials "${ALERT_WEBHOOK_URL:-}")
   printf 'kiosk-monitor version: %s\n' "$SCRIPT_VERSION"
   printf 'Config file:           %s\n' "$CONFIG_FILE"
   printf 'Desktop user (config): %s\n' "${GUI_USER:-auto-detect}"
@@ -7500,6 +7606,19 @@ PY
     printf '  commands    : %s (navigate: %s%s)\n' \
       "${MQTT_ALLOW_COMMANDS:-true}" "${MQTT_ALLOW_NAVIGATE:-true}" \
       "${MQTT_NAVIGATE_ALLOWED_HOSTS:+; allowed hosts: $MQTT_NAVIGATE_ALLOWED_HOSTS}"
+  fi
+  if [ -n "$safe_alert_url" ]; then
+    local alert_eff_fmt
+    alert_eff_fmt=$(_detect_alert_webhook_format "$ALERT_WEBHOOK_URL" "${ALERT_WEBHOOK_FORMAT:-auto}")
+    printf '\nAlerts (webhook):\n'
+    printf '  url         : %s\n' "$safe_alert_url"
+    if [ "${ALERT_WEBHOOK_FORMAT:-auto}" = "auto" ]; then
+      printf '  format      : auto (%s)\n' "$alert_eff_fmt"
+    else
+      printf '  format      : %s\n' "${ALERT_WEBHOOK_FORMAT}"
+    fi
+    printf '  cooldown    : %ss (0 = disabled)\n' "${ALERT_COOLDOWN:-900}"
+    printf '  http policy : %s\n' "$([ "${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}" = "true" ] && echo "http+https allowed" || echo "https-only")"
   fi
   if [ "$MODE" = "chrome" ] || { [ -n "${MODE2:-}" ] && [ "${MODE2:-}" = "chrome" ]; }; then
     printf '\nFrigate helper:\n'
@@ -10787,10 +10906,18 @@ _mqtt_check_nav_returns() {
 }
 
 _drain_mqtt_commands() {
-  _MQTT_DRAINED_COUNT=0
-  local cmd_file="${MQTT_CMD_FILE:-${PROFILE_PERSIST_ROOT%/}/kiosk-monitor-mqtt.cmd}"
+  local override_file="${1:-}"
+  local source="${2:-mqtt}"
+  local src_label="MQTT"
+  if [ "$source" = "cli" ]; then
+    _CLI_DRAINED_COUNT=0
+    src_label="CLI"
+  else
+    _MQTT_DRAINED_COUNT=0
+  fi
+  local cmd_file="${override_file:-${MQTT_CMD_FILE:-${PROFILE_PERSIST_ROOT%/}/kiosk-monitor-mqtt.cmd}}"
   [ -s "$cmd_file" ] || return 0
-  if [ "${MQTT_ALLOW_COMMANDS:-true}" != "true" ]; then
+  if [ "$source" != "cli" ] && [ "${MQTT_ALLOW_COMMANDS:-true}" != "true" ]; then
     rm -f "$cmd_file" 2>/dev/null || true
     return 0
   fi
@@ -10812,7 +10939,7 @@ _drain_mqtt_commands() {
   fi
   [ "$moved" = "yes" ] && [ -f "$drain_tmp" ] || return 0
 
-  local line verb arg1 arg2 arg3 id now
+  local line verb arg1 arg2 arg3 id now drained=0
   now=$(date +%s)
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -10835,12 +10962,12 @@ _drain_mqtt_commands() {
             INSTANCE_OUTPUT_MISS[$id]=0
             INSTANCE_STALL_COUNT[$id]=0
             INSTANCE_NO_WINDOW_COUNT[$id]=0
-            log_instance "$id" "display turned off via MQTT"
+            log_instance "$id" "display turned off via ${src_label}"
           else
-            log_instance "$id" "MQTT display_off failed (wlopm/xset unavailable or failed)"
+            log_instance "$id" "${src_label} display_off failed (wlopm/xset unavailable or failed)"
           fi
         done
-        _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        drained=$((drained + 1))
         ;;
       display_on)
         _DISPLAY_MANUAL_STATE="on"
@@ -10857,9 +10984,9 @@ _drain_mqtt_commands() {
           INSTANCE_LAST_HASH[$id]=""
           INSTANCE_STALL_COUNT[$id]=0
           INSTANCE_FIRST_FRAME_SEEN[$id]="no"
-          log_instance "$id" "display turned on via MQTT"
+          log_instance "$id" "display turned on via ${src_label}"
         done
-        _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        drained=$((drained + 1))
         ;;
       restart)
         case "${arg1:-all}" in
@@ -10867,12 +10994,12 @@ _drain_mqtt_commands() {
             for id in "${INSTANCES[@]}"; do
               restart_instance "$id" || true
             done
-            _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+            drained=$((drained + 1))
             ;;
           1|2)
             if [ -n "${INSTANCE_MODE[$arg1]:-}" ]; then
               restart_instance "$arg1" || true
-              _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+              drained=$((drained + 1))
             fi
             ;;
         esac
@@ -10885,7 +11012,7 @@ _drain_mqtt_commands() {
                 INSTANCE_NAV_RETURN_AT[$id]=0
                 INSTANCE_NAV_RETURN_URL[$id]=""
                 _rotate_playlist_instance "$id" "$now" || true
-                _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+                drained=$((drained + 1))
               fi
             done
             ;;
@@ -10894,19 +11021,820 @@ _drain_mqtt_commands() {
               INSTANCE_NAV_RETURN_AT[$arg1]=0
               INSTANCE_NAV_RETURN_URL[$arg1]=""
               _rotate_playlist_instance "$arg1" "$now" || true
-              _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+              drained=$((drained + 1))
             fi
             ;;
         esac
         ;;
       navigate)
-        if _mqtt_navigate_instance "$arg1" "$arg2" "$arg3" "$now"; then
-          _MQTT_DRAINED_COUNT=$((_MQTT_DRAINED_COUNT + 1))
+        if [ "$source" = "cli" ]; then
+          if _cli_navigate_instance "$arg1" "$arg2" "$arg3" "$now"; then
+            drained=$((drained + 1))
+          fi
+        else
+          if _mqtt_navigate_instance "$arg1" "$arg2" "$arg3" "$now"; then
+            drained=$((drained + 1))
+          fi
         fi
         ;;
     esac
   done < "$drain_tmp"
   rm -f "$drain_tmp" 2>/dev/null || true
+  if [ "$source" = "cli" ]; then
+    _CLI_DRAINED_COUNT="$drained"
+  else
+    _MQTT_DRAINED_COUNT="$drained"
+  fi
+  return 0
+}
+
+_cli_navigate_instance() {
+  local id=$1 duration=${2:-0} url=${3:-} now=${4:-$(date +%s)}
+  [[ "$id" =~ ^[12]$ ]] || return 1
+  [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || {
+    log_instance "$id" "CLI navigate skipped — instance is not Chrome (mode=${INSTANCE_MODE[$id]:-unset})"
+    return 1
+  }
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$url"; then
+    log_instance "$id" "CLI navigate rejected — unsafe URL"
+    return 1
+  fi
+  local scheme_lc=""
+  [[ "$url" == *"://"* ]] && scheme_lc=$(printf '%s' "${url%%://*}" | tr '[:upper:]' '[:lower:]')
+  case "$scheme_lc" in
+    http|https)
+      url="${scheme_lc}://${url#*://}"
+      ;;
+    *)
+      log_instance "$id" "CLI navigate rejected — disallowed URL scheme"
+      return 1
+      ;;
+  esac
+  local rest="${url#*://}"
+  if [ -z "$rest" ] || [[ "$rest" == /* ]]; then
+    log_instance "$id" "CLI navigate rejected — URL missing host"
+    return 1
+  fi
+  if ! [[ "$duration" =~ ^[0-9]+$ ]]; then
+    duration=0
+  fi
+  [ "$duration" -gt 86400 ] && duration=86400
+
+  local explicit_port=""
+  if [ -n "${DEVTOOLS_REMOTE_PORT:-}" ] && [[ "$DEVTOOLS_REMOTE_PORT" =~ ^[0-9]+$ ]]; then
+    explicit_port="$DEVTOOLS_REMOTE_PORT"
+    if [ "$id" -gt 1 ]; then
+      explicit_port=$((explicit_port + id - 1))
+    fi
+  fi
+
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
+
+  if _chrome_cdp_navigate "${INSTANCE_PROFILE_DIR[$id]}" "$url" "$explicit_port"; then
+    if [ "$duration" -gt 0 ]; then
+      if [ -z "${INSTANCE_NAV_RETURN_URL[$id]:-}" ]; then
+        INSTANCE_NAV_RETURN_URL[$id]="${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}"
+      fi
+      INSTANCE_NAV_RETURN_AT[$id]=$((now + duration))
+      log_instance "$id" "CLI navigated to $safe_url (auto-return in ${duration}s)"
+    else
+      INSTANCE_NAV_RETURN_AT[$id]=0
+      INSTANCE_NAV_RETURN_URL[$id]=""
+      log_instance "$id" "CLI navigated to $safe_url"
+    fi
+    INSTANCE_ACTIVE_URL[$id]="$url"
+    INSTANCE_ON_WAITING_PAGE[$id]="no"
+    INSTANCE_LAST_HASH[$id]=""
+    INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_FAIL_COUNT[$id]=0
+    INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+    return 0
+  fi
+
+  # Single-URL kiosks start without CDP until first CLI navigate; enable
+  # loopback-only CDP on demand and relaunch once so subsequent navigations
+  # and popup auto-returns run in-place with zero flicker.
+  local port_file="${INSTANCE_PROFILE_DIR[$id]%/}/DevToolsActivePort"
+  if [ -z "$explicit_port" ] && [ ! -r "$port_file" ] \
+     && declare -F process_alive >/dev/null 2>&1 && process_alive "${INSTANCE_PID[$id]:-}"; then
+    declare -p _INSTANCE_CLI_CDP >/dev/null 2>&1 || declare -gA _INSTANCE_CLI_CDP=()
+    if [ "${_INSTANCE_CLI_CDP[$id]:-no}" != "yes" ]; then
+      _INSTANCE_CLI_CDP[$id]="yes"
+      if [ "$duration" -gt 0 ]; then
+        if [ -z "${INSTANCE_NAV_RETURN_URL[$id]:-}" ]; then
+          INSTANCE_NAV_RETURN_URL[$id]="${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}"
+        fi
+        INSTANCE_NAV_RETURN_AT[$id]=$((now + duration))
+      else
+        INSTANCE_NAV_RETURN_AT[$id]=0
+        INSTANCE_NAV_RETURN_URL[$id]=""
+      fi
+      INSTANCE_ACTIVE_URL[$id]="$url"
+      INSTANCE_ON_WAITING_PAGE[$id]="no"
+      INSTANCE_LAST_HASH[$id]=""
+      INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_FAIL_COUNT[$id]=0
+      INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+      log_instance "$id" "CLI navigate: enabling loopback CDP and relaunching to $safe_url"
+      stop_instance "$id"
+      refresh_outputs || true
+      launch_instance "$id" || { log_instance "$id" "CLI navigate relaunch failed"; return 1; }
+      return 0
+    fi
+  fi
+
+  log_instance "$id" "CLI CDP navigation failed for $safe_url"
+  return 1
+}
+
+_drain_cli_commands() {
+  _CLI_DRAINED_COUNT=0
+  local cmd_file="${CLI_CMD_FILE:-${PROFILE_PERSIST_ROOT%/}/kiosk-monitor-cli.cmd}"
+  _drain_mqtt_commands "$cmd_file" cli
+}
+
+# ======================================================================
+# Direct CLI remote control & live screenshot subcommands
+# ======================================================================
+_find_watchdog_pid() {
+  local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
+  local pid="" p_uid="" sf_uid="" gui_uid=""
+  if [ -n "${GUI_USER:-}" ] && id -u "$GUI_USER" >/dev/null 2>&1; then
+    gui_uid=$(id -u "$GUI_USER" 2>/dev/null || echo "")
+  fi
+  if [ -r "$sf" ] && [ ! -L "$sf" ]; then
+    pid=$(_state_get "STATE_PID" "$sf")
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] && [ "$pid" -ne "$$" ] && kill -0 "$pid" 2>/dev/null; then
+      if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        # Verify state file and target PID ownership before root sends SIGUSR1.
+        sf_uid=$(stat -c %u "$sf" 2>/dev/null || stat -f %u "$sf" 2>/dev/null || echo "")
+        p_uid=$(ps -p "$pid" -o uid= 2>/dev/null | tr -d '[:space:]' || echo "")
+        if { [ "$sf_uid" = "0" ] || { [ -n "$gui_uid" ] && [ "$sf_uid" = "$gui_uid" ]; }; } \
+           && { [ "$p_uid" = "0" ] || { [ -n "$gui_uid" ] && [ "$p_uid" = "$gui_uid" ]; }; }; then
+          printf '%s\n' "$pid"
+          return 0
+        fi
+      else
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
+  fi
+  # Only consult system-wide systemd/pgrep when using the default STATE_FILE
+  # so isolated --config instances never signal an unrelated watchdog.
+  if [ "$sf" = "/dev/shm/kiosk-monitor.state" ]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet kiosk-monitor.service 2>/dev/null; then
+      pid=$(systemctl show --value -p MainPID kiosk-monitor.service 2>/dev/null || true)
+      if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] && [ "$pid" -ne "$$" ] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+      local cand
+      while IFS= read -r cand; do
+        [[ "$cand" =~ ^[0-9]+$ ]] || continue
+        [ "$cand" -gt 1 ] && [ "$cand" -ne "$$" ] || continue
+        if kill -0 "$cand" 2>/dev/null; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+      done < <(pgrep -f 'kiosk-monitor(\.sh)?[[:space:]].*--run' 2>/dev/null || true)
+    fi
+  fi
+  return 1
+}
+
+_cli_cmd_file_path() {
+  if [ -n "${CLI_CMD_FILE:-}" ]; then
+    printf '%s\n' "$CLI_CMD_FILE"
+  else
+    printf '%s/kiosk-monitor-cli.cmd\n' "$(_remote_config_cache_dir)"
+  fi
+}
+
+_queue_runtime_command() {
+  local wd_pid=$1 cmd_line=$2
+  local cmd_file cmd_dir lock_file
+  cmd_file=$(_cli_cmd_file_path)
+  cmd_dir=$(dirname "$cmd_file")
+  lock_file="${cmd_file}.lock"
+  if [ -L "$cmd_file" ] || [ -L "$lock_file" ]; then
+    printf 'Error: refusing to write to symlinked command queue %s\n' "$cmd_file" >&2
+    return 1
+  fi
+  if [ ! -d "$cmd_dir" ]; then
+    mkdir -p "$cmd_dir" 2>/dev/null || { printf 'Error: cannot create runtime dir %s\n' "$cmd_dir" >&2; return 1; }
+    if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ] && id -u "$GUI_USER" >/dev/null 2>&1; then
+      chown "$GUI_USER":"$GUI_USER" "$cmd_dir" 2>/dev/null || true
+    fi
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    (
+      umask 077
+      exec 201>"$lock_file"
+      flock -x 201 2>/dev/null || true
+      printf '%s\n' "$cmd_line" >> "$cmd_file"
+      chmod 0600 "$cmd_file" "$lock_file" 2>/dev/null || true
+    ) || { printf 'Error: cannot write command queue %s\n' "$cmd_file" >&2; return 1; }
+  else
+    (
+      umask 077
+      printf '%s\n' "$cmd_line" >> "$cmd_file"
+      chmod 0600 "$cmd_file" 2>/dev/null || true
+    ) || { printf 'Error: cannot write command queue %s\n' "$cmd_file" >&2; return 1; }
+  fi
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ] && id -u "$GUI_USER" >/dev/null 2>&1; then
+    chown "$GUI_USER":"$GUI_USER" "$cmd_file" 2>/dev/null || true
+    [ -e "$lock_file" ] && chown "$GUI_USER":"$GUI_USER" "$lock_file" 2>/dev/null || true
+  fi
+  if ! kill -USR1 "$wd_pid" 2>/dev/null; then
+    printf 'Error: failed to signal SIGUSR1 to watchdog PID %s\n' "$wd_pid" >&2
+    return 1
+  fi
+  return 0
+}
+
+_cli_prepare_gui_session() {
+  if [ -z "${GUI_USER:-}" ] || [ "$GUI_USER" = "root" ]; then
+    auto_detect_gui_user 2>/dev/null || true
+  fi
+  if [ -z "${GUI_USER:-}" ]; then
+    GUI_USER=$(id -un 2>/dev/null || echo "")
+  fi
+  GUI_UID=$(id -u "$GUI_USER" 2>/dev/null || true)
+  [ -n "${GUI_UID:-}" ] || { printf 'Error: unable to resolve desktop user GUI_USER.\n' >&2; return 1; }
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${GUI_UID}}"
+  case "${SESSION_TYPE:-}" in
+    wayland|x11) return 0 ;;
+  esac
+  if _detect_wayland "$GUI_UID" 2>/dev/null; then
+    return 0
+  fi
+  if _detect_x11 "$GUI_UID" 2>/dev/null; then
+    return 0
+  fi
+  printf 'Error: no reachable Wayland or X11 display session detected for user %s.\n' "$GUI_USER" >&2
+  return 1
+}
+
+cli_display_self() {
+  if [ "$#" -ne 1 ]; then
+    printf 'Error: --display requires exactly one argument: on or off\n' >&2
+    return 2
+  fi
+  local state=$1
+  case "$state" in
+    on|off) ;;
+    *)
+      printf 'Error: --display expects strictly "on" or "off" (got "%s")\n' "$state" >&2
+      return 2
+      ;;
+  esac
+  main_init
+  if [ -z "${GUI_USER:-}" ] || [ "$GUI_USER" = "root" ]; then
+    auto_detect_gui_user 2>/dev/null || true
+  fi
+  local wd_pid=""
+  wd_pid=$(_find_watchdog_pid 2>/dev/null || true)
+  if [ -n "$wd_pid" ]; then
+    _queue_runtime_command "$wd_pid" "display_${state}" || return 1
+    printf 'Queued display_%s for watchdog PID %s.\n' "$state" "$wd_pid"
+    return 0
+  fi
+
+  # Watchdog not running: fall back directly to wlopm (Wayland) or xset dpms (X11).
+  _cli_prepare_gui_session || return 1
+  PROFILE_RUNTIME_ROOT="${PROFILE_ROOT:-$(gui_user_home "${GUI_USER:-${USER:-}}")/.local/share/kiosk-monitor}"
+  setup_instances
+  refresh_outputs >/dev/null 2>&1 || true
+
+  if [ "${SESSION_TYPE:-}" = "x11" ]; then
+    if _set_display_power 1 "$state"; then
+      printf 'Display turned %s (X11 DPMS).\n' "$state"
+      return 0
+    fi
+    printf 'Error: failed to toggle X11 DPMS display power (xset unavailable or failed).\n' >&2
+    return 1
+  fi
+
+  if ! command -v wlopm >/dev/null 2>&1; then
+    printf 'Error: wlopm not found in PATH (required to control Wayland display power).\n' >&2
+    return 1
+  fi
+  local -a targets=()
+  local -A seen_out=()
+  local id out
+  for id in "${INSTANCES[@]}"; do
+    resolve_output_geometry "$id" >/dev/null 2>&1 || true
+    out="${INSTANCE_OUTPUT[$id]:-}"
+    if [ -n "$out" ] && [ -z "${seen_out[$out]:-}" ]; then
+      seen_out["$out"]=1
+      targets+=( "$out" )
+    fi
+  done
+  if [ "${#targets[@]}" -eq 0 ]; then
+    for out in "${OUTPUTS_NAMES[@]}"; do
+      if [ -n "$out" ] && [ -z "${seen_out[$out]:-}" ]; then
+        seen_out["$out"]=1
+        targets+=( "$out" )
+      fi
+    done
+  fi
+  if [ "${#targets[@]}" -eq 0 ]; then
+    printf 'Error: no connected Wayland outputs found.\n' >&2
+    return 1
+  fi
+  local ok=0 fail=0
+  for out in "${targets[@]}"; do
+    if as_gui wlopm "--${state}" "$out" >/dev/null 2>&1; then
+      ok=$((ok + 1))
+    else
+      printf 'Error: wlopm --%s %s failed.\n' "$state" "$out" >&2
+      fail=$((fail + 1))
+    fi
+  done
+  [ "$ok" -gt 0 ] && [ "$fail" -eq 0 ] || return 1
+  printf 'Display turned %s (%s).\n' "$state" "${targets[*]}"
+  return 0
+}
+
+cli_next_self() {
+  if [ "$#" -gt 1 ]; then
+    printf 'Error: --next accepts at most one argument: 1, 2, or all\n' >&2
+    return 2
+  fi
+  local target="${1:-1}"
+  case "$target" in
+    1|2|all) ;;
+    *)
+      printf 'Error: --next target must be 1, 2, or all (got "%s")\n' "$target" >&2
+      return 2
+      ;;
+  esac
+  main_init
+  if [ -z "${GUI_USER:-}" ] || [ "$GUI_USER" = "root" ]; then
+    auto_detect_gui_user 2>/dev/null || true
+  fi
+  local wd_pid=""
+  wd_pid=$(_find_watchdog_pid 2>/dev/null || true)
+  if [ -z "$wd_pid" ]; then
+    printf 'Error: kiosk-monitor watchdog is not running (cannot advance playlist).\n' >&2
+    return 1
+  fi
+  _queue_runtime_command "$wd_pid" "next ${target}" || return 1
+  printf 'Queued playlist advance (next %s) for watchdog PID %s.\n' "$target" "$wd_pid"
+  return 0
+}
+
+cli_navigate_self() {
+  local target="1" url="" duration="0"
+  local -a pos=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --duration)
+        shift
+        [ "$#" -gt 0 ] || { printf 'Error: --duration requires seconds (0..86400)\n' >&2; return 2; }
+        duration="$1"
+        ;;
+      --duration=*)
+        duration="${1#--duration=}"
+        ;;
+      --)
+        shift
+        while [ "$#" -gt 0 ]; do
+          pos+=( "$1" )
+          shift
+        done
+        break
+        ;;
+      -*)
+        printf 'Error: unknown --navigate option: %s\n' "$1" >&2
+        return 2
+        ;;
+      *)
+        pos+=( "$1" )
+        ;;
+    esac
+    shift
+  done
+
+  if [ "${#pos[@]}" -eq 1 ]; then
+    target="1"
+    url="${pos[0]}"
+  elif [ "${#pos[@]}" -eq 2 ]; then
+    target="${pos[0]}"
+    url="${pos[1]}"
+  else
+    printf 'Error: usage: kiosk-monitor --navigate [1|2] URL [--duration SEC]\n' >&2
+    return 2
+  fi
+
+  case "$target" in
+    1|2) ;;
+    *)
+      printf 'Error: --navigate instance must be 1 or 2 (got "%s")\n' "$target" >&2
+      return 2
+      ;;
+  esac
+  if ! [[ "$duration" =~ ^[0-9]+$ ]] || [ "$duration" -gt 86400 ]; then
+    printf 'Error: --duration must be an integer between 0 and 86400 (got "%s")\n' "$duration" >&2
+    return 2
+  fi
+  if ! _url_is_safe_arg "$url"; then
+    printf 'Error: --navigate rejected unsafe URL\n' >&2
+    return 2
+  fi
+  local scheme_lc=""
+  [[ "$url" == *"://"* ]] && scheme_lc=$(printf '%s' "${url%%://*}" | tr '[:upper:]' '[:lower:]')
+  case "$scheme_lc" in
+    http|https)
+      url="${scheme_lc}://${url#*://}"
+      ;;
+    *)
+      printf 'Error: --navigate only allows http:// or https:// URLs\n' >&2
+      return 2
+      ;;
+  esac
+  local rest="${url#*://}"
+  if [ -z "$rest" ] || [[ "$rest" == /* ]]; then
+    printf 'Error: --navigate URL is missing host\n' >&2
+    return 2
+  fi
+
+  main_init
+  if [ -z "${GUI_USER:-}" ] || [ "$GUI_USER" = "root" ]; then
+    auto_detect_gui_user 2>/dev/null || true
+  fi
+  local wd_pid=""
+  wd_pid=$(_find_watchdog_pid 2>/dev/null || true)
+  if [ -z "$wd_pid" ]; then
+    printf 'Error: kiosk-monitor watchdog is not running (cannot navigate).\n' >&2
+    return 1
+  fi
+  _queue_runtime_command "$wd_pid" "navigate ${target} ${duration} ${url}" || return 1
+  local safe_url
+  safe_url=$(_redact_url_credentials "$url")
+  if [ "$duration" -gt 0 ]; then
+    printf 'Queued navigate for instance %s -> %s (duration %ss, watchdog PID %s).\n' "$target" "$safe_url" "$duration" "$wd_pid"
+  else
+    printf 'Queued navigate for instance %s -> %s (watchdog PID %s).\n' "$target" "$safe_url" "$wd_pid"
+  fi
+  return 0
+}
+
+cli_screenshot_self() {
+  local id="1" out_path=""
+  local -a pos=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -o|--output)
+        shift
+        [ "$#" -gt 0 ] || { printf 'Error: %s requires a file path\n' "--output" >&2; return 2; }
+        out_path="$1"
+        ;;
+      --output=*)
+        out_path="${1#--output=}"
+        ;;
+      -*)
+        printf 'Error: unknown --screenshot option: %s\n' "$1" >&2
+        return 2
+        ;;
+      *)
+        pos+=( "$1" )
+        ;;
+    esac
+    shift
+  done
+
+  if [ "${#pos[@]}" -gt 1 ]; then
+    printf 'Error: usage: kiosk-monitor --screenshot [1|2] [-o PATH | --output PATH]\n' >&2
+    return 2
+  fi
+  if [ "${#pos[@]}" -eq 1 ]; then
+    id="${pos[0]}"
+  fi
+  case "$id" in
+    1|2) ;;
+    *)
+      printf 'Error: --screenshot instance must be 1 or 2 (got "%s")\n' "$id" >&2
+      return 2
+      ;;
+  esac
+  if [ -z "$out_path" ]; then
+    out_path="/tmp/kiosk-monitor-screen-${id}.png"
+  fi
+  if [ -d "$out_path" ] || [[ "$out_path" == */ ]]; then
+    printf 'Error: screenshot output path is a directory: %s\n' "$out_path" >&2
+    return 1
+  fi
+  if [ -L "$out_path" ]; then
+    printf 'Error: refusing to overwrite symlinked output path: %s\n' "$out_path" >&2
+    return 1
+  fi
+
+  main_init
+  local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
+  local state_target=""
+  if [ -r "$sf" ] && [ ! -L "$sf" ]; then
+    state_target=$(_state_get "STATE_${id}_TARGET" "$sf")
+  fi
+  if [ "$id" = "2" ] && [ -z "${MODE2:-}" ] && [ -z "$state_target" ]; then
+    printf 'Error: instance 2 is not configured.\n' >&2
+    return 1
+  fi
+
+  _cli_prepare_gui_session || return 1
+  PROFILE_RUNTIME_ROOT="${PROFILE_ROOT:-$(gui_user_home "${GUI_USER:-${USER:-}}")/.local/share/kiosk-monitor}"
+  setup_instances
+  if ! refresh_outputs >/dev/null 2>&1 || [ "${#OUTPUTS_NAMES[@]}" -eq 0 ]; then
+    printf 'Error: no connected display outputs found (backend=%s).\n' "${SESSION_TYPE:-unknown}" >&2
+    return 1
+  fi
+
+  local out_name=""
+  if [ -n "$state_target" ] && [ -n "${OUTPUT_GEOMETRY[$state_target]:-}" ]; then
+    out_name="$state_target"
+  elif [ -n "${INSTANCE_MODE[$id]:-}" ]; then
+    resolve_output_geometry "$id" >/dev/null 2>&1 || true
+    out_name="${INSTANCE_OUTPUT[$id]:-}"
+  fi
+  if [ -z "$out_name" ] || [ -z "${OUTPUT_GEOMETRY[$out_name]:-}" ]; then
+    printf 'Error: output "%s" for instance %s is not connected.\n' "${out_name:-auto}" "$id" >&2
+    return 1
+  fi
+
+  local out_dir tmp
+  out_dir=$(dirname "$out_path")
+  mkdir -p "$out_dir" 2>/dev/null || { printf 'Error: cannot create output directory %s\n' "$out_dir" >&2; return 1; }
+  tmp=$(umask 077 && mktemp "${out_dir%/}/.kiosk-monitor-screen.XXXXXX" 2>/dev/null) || {
+    printf 'Error: cannot create temporary screenshot file in %s\n' "$out_dir" >&2
+    return 1
+  }
+  chmod 0600 "$tmp" 2>/dev/null || true
+
+  local captured="no"
+  if [ "${SESSION_TYPE:-}" = "x11" ]; then
+    local geo="${OUTPUT_GEOMETRY[$out_name]:-}" gx gy gw gh
+    # shellcheck disable=SC2086
+    set -- $geo
+    gx=$1; gy=$2; gw=$3; gh=$4
+    if command -v import >/dev/null 2>&1; then
+      if as_gui import -silent -window root -crop "${gw}x${gh}+${gx}+${gy}" \
+            -display "${DISPLAY:-:0}" png:- >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        captured="yes"
+      fi
+    fi
+    if [ "$captured" = "no" ] && command -v maim >/dev/null 2>&1; then
+      if as_gui maim -g "${gw}x${gh}+${gx}+${gy}" -f png >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        captured="yes"
+      fi
+    fi
+    if [ "$captured" = "no" ]; then
+      rm -f "$tmp"
+      printf 'Error: X11 screenshot capture failed for output %s (install imagemagick or maim).\n' "$out_name" >&2
+      return 1
+    fi
+  else
+    if ! command -v grim >/dev/null 2>&1; then
+      rm -f "$tmp"
+      printf 'Error: grim not found in PATH (required for Wayland screenshots).\n' >&2
+      return 1
+    fi
+    if as_gui grim -o "$out_name" -t png - >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+      captured="yes"
+    else
+      rm -f "$tmp"
+      printf 'Error: grim capture failed for output %s.\n' "$out_name" >&2
+      return 1
+    fi
+  fi
+
+  chmod 0600 "$tmp" 2>/dev/null || true
+  if ! mv -f "$tmp" "$out_path" 2>/dev/null; then
+    rm -f "$tmp"
+    printf 'Error: failed to save screenshot to %s\n' "$out_path" >&2
+    return 1
+  fi
+  printf '%s\n' "$out_path"
+  return 0
+}
+
+# ======================================================================
+# Alert Webhooks (local-only; async fire-and-forget with per-key cooldown)
+# ======================================================================
+_validate_alert_webhook_url() {
+  local raw="${1:-${ALERT_WEBHOOK_URL:-}}"
+  [ -n "$raw" ] || return 1
+  local allow_http
+  allow_http=$(printf '%s' "${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}" | tr '[:upper:]' '[:lower:]')
+  if ! _url_is_safe_arg "$raw"; then
+    echo "alert-webhook: URL contains unsafe characters or leading '-'" >&2
+    return 1
+  fi
+  local scheme_lc=""
+  [[ "$raw" == *"://"* ]] && scheme_lc=$(printf '%s' "${raw%%://*}" | tr '[:upper:]' '[:lower:]')
+  case "$scheme_lc" in
+    https)
+      raw="https://${raw#*://}"
+      ;;
+    http)
+      if [ "$allow_http" != "true" ]; then
+        echo "alert-webhook: rejecting plain http:// URL (HTTPS required unless ALERT_WEBHOOK_ALLOW_INSECURE_HTTP=true)" >&2
+        return 1
+      fi
+      raw="http://${raw#*://}"
+      ;;
+    *)
+      echo "alert-webhook: unsupported URL scheme (only https:// allowed by default)" >&2
+      return 1
+      ;;
+  esac
+  local rest="${raw#*://}"
+  if [ -z "$rest" ] || [[ "$rest" == /* ]]; then
+    echo "alert-webhook: URL is missing host" >&2
+    return 1
+  fi
+  printf '%s\n' "$raw"
+}
+
+_detect_alert_webhook_format() {
+  local url=${1:-} fmt
+  fmt=$(printf '%s' "${2:-${ALERT_WEBHOOK_FORMAT:-auto}}" | tr '[:upper:]' '[:lower:]')
+  case "$fmt" in
+    json|ntfy|discord|slack)
+      printf '%s\n' "$fmt"
+      return 0
+      ;;
+  esac
+  local url_lc hostpath host path
+  url_lc=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
+  hostpath="${url_lc#*://}"
+  host="${hostpath%%[/?#]*}"
+  host="${host##*@}"
+  host="${host%:*}"
+  if [ "$hostpath" = "${hostpath#*/}" ]; then
+    path="/"
+  else
+    path="/${hostpath#*/}"
+  fi
+  path="${path%%[?#]*}"
+  case "$host" in
+    ntfy.sh|*.ntfy.sh)
+      printf 'ntfy\n'; return 0 ;;
+    hooks.slack.com)
+      printf 'slack\n'; return 0 ;;
+    discord.com|*.discord.com|discordapp.com|*.discordapp.com)
+      case "$path" in
+        /api/webhooks|/api/webhooks/*)
+          printf 'discord\n'; return 0 ;;
+      esac
+      ;;
+  esac
+  case "$path" in
+    /ntfy|/ntfy/*|*/ntfy|*/ntfy/*)
+      printf 'ntfy\n'; return 0 ;;
+  esac
+  printf 'json\n'
+}
+
+_send_alert_webhook() {
+  local id=$1 event=$2 msg=$3
+  local now="${4:-$(date +%s)}"
+  _ALERT_LAST_PID=""
+  [ -n "${ALERT_WEBHOOK_URL:-}" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+
+  local eff_url
+  if ! eff_url=$(_validate_alert_webhook_url "$ALERT_WEBHOOK_URL" 2>/dev/null); then
+    log "Alert webhook skipped: invalid ALERT_WEBHOOK_URL"
+    return 1
+  fi
+  if [ -n "${ALERT_WEBHOOK_AUTH_FILE:-}" ] && [ ! -r "$ALERT_WEBHOOK_AUTH_FILE" ]; then
+    log "Alert webhook skipped: ALERT_WEBHOOK_AUTH_FILE '$ALERT_WEBHOOK_AUTH_FILE' is not readable"
+    return 1
+  fi
+
+  # Ensure associative array exists even when loaded standalone in unit tests.
+  declare -p ALERT_LAST_SENT >/dev/null 2>&1 || declare -gA ALERT_LAST_SENT=()
+  local cooldown="${ALERT_COOLDOWN:-900}"
+  [[ "$cooldown" =~ ^[0-9]+$ ]] || cooldown=900
+  local key="${id}:${event}"
+  local last="${ALERT_LAST_SENT[$key]:-0}"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  if [ "$cooldown" -gt 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt "$cooldown" ]; then
+    debug "Alert webhook suppressed by cooldown for ${key} ($((cooldown - (now - last)))s remaining)"
+    return 0
+  fi
+  ALERT_LAST_SENT[$key]="$now"
+
+  local fmt allow_http proto_spec
+  fmt=$(_detect_alert_webhook_format "$eff_url" "${ALERT_WEBHOOK_FORMAT:-auto}")
+  allow_http=$(printf '%s' "${ALERT_WEBHOOK_ALLOW_INSECURE_HTTP:-false}" | tr '[:upper:]' '[:lower:]')
+  if [ "$allow_http" = "true" ]; then
+    proto_spec="=http,https"
+  else
+    proto_spec="=https"
+  fi
+
+  local host mode output ts_iso
+  host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "kiosk")
+  mode="${INSTANCE_MODE[$id]:-unknown}"
+  output="${INSTANCE_OUTPUT[$id]:-auto}"
+  ts_iso=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '%s' "$now")
+
+  local cfg_stdin=""
+  # Pass webhook URL and headers via curl -K - stdin so path tokens and auth
+  # secrets never appear in argv process listings.
+  cfg_stdin+="url = \"$(_curl_cfg_escape "$eff_url")\""$'\n'
+  if [ "$fmt" = "ntfy" ]; then
+    local prio="default" tags="warning,tv"
+    case "$event" in
+      backoff|oom|output_disconnected) prio="high"; tags="rotating_light,tv" ;;
+    esac
+    cfg_stdin+="header = \"Title: $(_curl_cfg_escape "kiosk-monitor (${host}): ${event}")\""$'\n'
+    cfg_stdin+="header = \"Priority: ${prio}\""$'\n'
+    cfg_stdin+="header = \"Tags: ${tags}\""$'\n'
+    cfg_stdin+="header = \"Content-Type: text/plain; charset=utf-8\""$'\n'
+  else
+    cfg_stdin+="header = \"Content-Type: application/json\""$'\n'
+  fi
+
+  local -a redir_args=( -L --max-redirs 3 )
+  if [ -n "${ALERT_WEBHOOK_AUTH_FILE:-}" ]; then
+    # Never follow redirects when custom auth headers are attached.
+    redir_args=( --max-redirs 0 )
+    local auth_line
+    while IFS= read -r auth_line || [ -n "$auth_line" ]; do
+      auth_line="${auth_line%$'\r'}"
+      auth_line="${auth_line#"${auth_line%%[![:space:]]*}"}"
+      auth_line="${auth_line%"${auth_line##*[![:space:]]}"}"
+      case "$auth_line" in ""|\#*) continue ;; esac
+      cfg_stdin+="header = \"$(_curl_cfg_escape "$auth_line")\""$'\n'
+    done < "$ALERT_WEBHOOK_AUTH_FILE"
+  fi
+
+  local ver="${SCRIPT_VERSION:-}"
+  (
+    payload_tmp=$(mktemp 2>/dev/null) || exit 0
+    chmod 0600 "$payload_tmp" 2>/dev/null || true
+    trap 'rm -f "$payload_tmp"' EXIT
+    if [ "$fmt" = "ntfy" ]; then
+      printf '[%s %s@%s] %s\n' "$id" "$mode" "$output" "$msg" > "$payload_tmp"
+    else
+      command -v python3 >/dev/null 2>&1 || exit 0
+      KM_ALERT_FMT="$fmt" \
+      KM_ALERT_VERSION="$ver" \
+      KM_ALERT_HOST="$host" \
+      KM_ALERT_TS="$ts_iso" \
+      KM_ALERT_INSTANCE="$id" \
+      KM_ALERT_MODE="$mode" \
+      KM_ALERT_OUTPUT="$output" \
+      KM_ALERT_EVENT="$event" \
+      KM_ALERT_MSG="$msg" \
+      python3 - <<'PY_ALERT' > "$payload_tmp" 2>/dev/null || exit 0
+import json, os, sys
+
+fmt = os.environ.get("KM_ALERT_FMT", "json")
+host = os.environ.get("KM_ALERT_HOST", "")
+inst = os.environ.get("KM_ALERT_INSTANCE", "")
+mode = os.environ.get("KM_ALERT_MODE", "")
+output = os.environ.get("KM_ALERT_OUTPUT", "")
+event = os.environ.get("KM_ALERT_EVENT", "")
+msg = os.environ.get("KM_ALERT_MSG", "")
+summary = f"[kiosk-monitor] {host} [{inst} {mode}@{output}] {event}: {msg}"
+
+if fmt == "discord":
+    body = {"content": summary}
+elif fmt == "slack":
+    body = {"text": summary}
+else:
+    body = {
+        "source": "kiosk-monitor",
+        "version": os.environ.get("KM_ALERT_VERSION", ""),
+        "host": host,
+        "timestamp": os.environ.get("KM_ALERT_TS", ""),
+        "instance": int(inst) if inst.isdigit() else inst,
+        "mode": mode,
+        "output": output,
+        "event": event,
+        "message": msg,
+    }
+
+sys.stdout.write(json.dumps(body))
+PY_ALERT
+    fi
+    # Deliberately never inherit IGNORE_TLS_ERRORS (-k / --insecure).
+    printf '%s' "$cfg_stdin" | curl -sS \
+      "${redir_args[@]}" \
+      --proto "$proto_spec" --proto-redir "$proto_spec" \
+      --connect-timeout 3 --max-time 6 \
+      -X POST --data-binary "@${payload_tmp}" \
+      -o /dev/null \
+      -K - >/dev/null 2>&1 || true
+  ) 200>&- &
+  _ALERT_LAST_PID=$!
   return 0
 }
 
@@ -11043,6 +11971,45 @@ PY
   fi
 }
 
+_doctor_check_alerts() {
+  [ -n "${ALERT_WEBHOOK_URL:-}" ] || return 0
+  local eff_url err_msg
+  if eff_url=$(_validate_alert_webhook_url "$ALERT_WEBHOOK_URL" 2>&1); then
+    local red_u fmt_eff fmt_disp
+    red_u=$(_redact_url_credentials "$eff_url")
+    fmt_eff=$(_detect_alert_webhook_format "$eff_url" "${ALERT_WEBHOOK_FORMAT:-auto}")
+    if [ "${ALERT_WEBHOOK_FORMAT:-auto}" = "auto" ]; then
+      fmt_disp="auto/${fmt_eff}"
+    else
+      fmt_disp="${ALERT_WEBHOOK_FORMAT}"
+    fi
+    case "$eff_url" in
+      http://*)
+        doctor_warn "ALERT_WEBHOOK_URL uses plain HTTP ($red_u) via ALERT_WEBHOOK_ALLOW_INSECURE_HTTP=true — prefer HTTPS (format=${fmt_disp}, cooldown=${ALERT_COOLDOWN:-900}s)"
+        ;;
+      https://*)
+        doctor_ok "ALERT_WEBHOOK_URL is HTTPS: $red_u (format=${fmt_disp}, cooldown=${ALERT_COOLDOWN:-900}s)"
+        ;;
+    esac
+  else
+    err_msg="$eff_url"
+    doctor_error "ALERT_WEBHOOK_URL invalid: $err_msg"
+  fi
+  if [ -n "${ALERT_WEBHOOK_AUTH_FILE:-}" ]; then
+    if [ ! -r "$ALERT_WEBHOOK_AUTH_FILE" ]; then
+      doctor_error "ALERT_WEBHOOK_AUTH_FILE is not readable: $ALERT_WEBHOOK_AUTH_FILE"
+    else
+      local perms
+      perms=$(stat -c %a "$ALERT_WEBHOOK_AUTH_FILE" 2>/dev/null || stat -f %Lp "$ALERT_WEBHOOK_AUTH_FILE" 2>/dev/null || echo "")
+      if [[ "$perms" =~ ^[0-9]+$ ]] && [ $(( 8#$perms & 8#077 )) -ne 0 ]; then
+        doctor_warn "ALERT_WEBHOOK_AUTH_FILE $ALERT_WEBHOOK_AUTH_FILE has permissive mode $perms — run chmod 0600"
+      else
+        doctor_ok "ALERT_WEBHOOK_AUTH_FILE readable with restricted permissions: $ALERT_WEBHOOK_AUTH_FILE"
+      fi
+    fi
+  fi
+}
+
 _doctor_check_playlist() {
   local id rot_iv len sth stall_window
   for id in "${INSTANCES[@]}"; do
@@ -11106,6 +12073,7 @@ doctor_self() {
   _doctor_check_playlist
   _doctor_check_remote_config
   _doctor_check_mqtt
+  _doctor_check_alerts
   _doctor_check_frigate
   _doctor_check_chrome_birdseye_strategy
   _doctor_check_vlc_rtsp_streams
@@ -11133,6 +12101,12 @@ Usage:
   kiosk-monitor --reconfig | --reconfigure
   kiosk-monitor --status [--json]
   kiosk-monitor --doctor
+  kiosk-monitor --display on|off          Toggle display power via watchdog (or wlopm/DPMS directly)
+  kiosk-monitor --next [1|2|all]          Advance active Chrome playlist slide immediately (default: 1)
+  kiosk-monitor --navigate [1|2] URL [--duration SEC]
+                                          Navigate active Chrome display in-place via loopback CDP
+  kiosk-monitor --screenshot [1|2] [-o PATH | --output PATH]
+                                          Capture live PNG of display output (default: /tmp/kiosk-monitor-screen-<id>.png)
   kiosk-monitor --discover-streams URL [--rtsp-port N] [--user USER] [--password PASS]
                                        [--api-key KEY | --api-key-file PATH] [--insecure]
                                           Probe Frigate, go2rtc, MediaMTX, Viseron, or
@@ -11158,6 +12132,7 @@ Config (/etc/kiosk-monitor/kiosk-monitor.conf):
   OUTPUT2    output name e.g. HDMI-A-2         (instance 2)
   REMOTE_CONFIG_URL HTTPS pull config overlay  (optional; supports {hostname})
   MQTT_HOST  MQTT broker for HA auto-discovery (optional; blank = disabled)
+  ALERT_WEBHOOK_URL HTTPS fault alert webhook  (optional; ntfy/Discord/Slack/JSON)
 
 Run as root for install/update/remove/reconfig. Runtime service runs as
 the detected desktop user. Primary-target prereqs on Raspberry Pi OS
@@ -11178,6 +12153,10 @@ case "${1:-}" in
   --doctor)  ACTION="doctor";  shift ;;
   --discover-streams) ACTION="discover-streams"; shift ;;
   --logs)    ACTION="logs";    shift ;;
+  --display) ACTION="display"; shift ;;
+  --next)    ACTION="next";    shift ;;
+  --navigate) ACTION="navigate"; shift ;;
+  --screenshot) ACTION="screenshot"; shift ;;
   --help|-h) ACTION="help";    shift ;;
   --version) ACTION="version"; shift ;;
 esac
@@ -11212,6 +12191,10 @@ case "$ACTION" in
   doctor)    doctor_self;                       exit $? ;;
   discover-streams) discover_frigate_streams "${ACTION_ARGS[@]}"; exit $? ;;
   logs)      logs_self    "${ACTION_ARGS[@]}"; exit 0 ;;
+  display)   cli_display_self    "${ACTION_ARGS[@]}"; exit $? ;;
+  next)      cli_next_self       "${ACTION_ARGS[@]}"; exit $? ;;
+  navigate)  cli_navigate_self   "${ACTION_ARGS[@]}"; exit $? ;;
+  screenshot) cli_screenshot_self "${ACTION_ARGS[@]}"; exit $? ;;
   help)      usage;                             exit 0 ;;
   version)   printf '%s\n' "$SCRIPT_VERSION";   exit 0 ;;
 esac
@@ -11342,6 +12325,7 @@ esac
 # --- profile runtime (shared among chrome instances) ---
 PROFILE_PERSIST_ROOT="${PROFILE_ROOT:-$(gui_user_home "$GUI_USER")/.local/share/kiosk-monitor}"
 PROFILE_RUNTIME_ROOT="$PROFILE_PERSIST_ROOT"
+CLI_CMD_FILE="${CLI_CMD_FILE:-${PROFILE_PERSIST_ROOT%/}/kiosk-monitor-cli.cmd}"
 prepare_profile_runtime
 start_profile_sync_timer
 
@@ -11445,6 +12429,8 @@ reload_instances() {
   INSTANCE_NO_WINDOW_COUNT=(); INSTANCE_IS_FRIGATE=(); INSTANCE_JSMPEG=()
   INSTANCE_JSMPEG_REASON=(); INSTANCE_RSS_MB=(); INSTANCE_LAST_RECYCLE_DAY=()
   INSTANCE_DISPLAY_OFF=()
+  ALERT_LAST_SENT=()
+  _INSTANCE_CLI_CDP=()
 
   local saved_gui_user="$GUI_USER" saved_log="$LOG" saved_state="$STATE_FILE" saved_lock="$LOCK_FILE"
   reset_config_defaults
@@ -11481,6 +12467,9 @@ cleanup() {
   _stop_mqtt_bridge 2>/dev/null || true
   if [ -n "${MQTT_CMD_FILE:-}" ]; then
     rm -f "$MQTT_CMD_FILE" "${MQTT_CMD_FILE}.lock" 2>/dev/null || true
+  fi
+  if [ -n "${CLI_CMD_FILE:-}" ]; then
+    rm -f "$CLI_CMD_FILE" "${CLI_CMD_FILE}.lock" 2>/dev/null || true
   fi
   local _did
   for _did in "${INSTANCES[@]:-}"; do
@@ -11555,10 +12544,12 @@ while true; do
   now=$(date +%s)
   state_dirty="no"
 
-  # Process any queued MQTT commands immediately (woken via SIGUSR1).
+  # Process any queued MQTT or local CLI commands immediately (woken via SIGUSR1).
   _MQTT_WAKE=0
   _drain_mqtt_commands
   [ "${_MQTT_DRAINED_COUNT:-0}" -gt 0 ] && state_dirty="yes"
+  _drain_cli_commands
+  [ "${_CLI_DRAINED_COUNT:-0}" -gt 0 ] && state_dirty="yes"
   _mqtt_check_nav_returns "$now"
   [ "${_MQTT_NAV_RETURNED:-0}" -gt 0 ] && state_dirty="yes"
 
@@ -11687,6 +12678,8 @@ while true; do
       INSTANCE_OUTPUT_MISS[$id]=$(( ${INSTANCE_OUTPUT_MISS[$id]:-0} + 1 ))
       if [ "${INSTANCE_OUTPUT_MISS[$id]}" -ge "$OUTPUT_MISS_GRACE" ]; then
         log_instance "$id" "output '${INSTANCE_OUTPUT[$id]}' not connected (${INSTANCE_OUTPUT_MISS[$id]} consecutive checks) — pausing"
+        declare -F _send_alert_webhook >/dev/null 2>&1 \
+          && _send_alert_webhook "$id" "output_disconnected" "Output '${INSTANCE_OUTPUT[$id]}' not connected (${INSTANCE_OUTPUT_MISS[$id]} consecutive checks) — pausing" || true
         stop_instance "$id"
         INSTANCE_PAUSED[$id]="yes"
         continue
@@ -11780,6 +12773,8 @@ while true; do
     if [ "${INSTANCE_MAX_MEM_MB:-0}" -gt 0 ] \
        && [ "${INSTANCE_RSS_MB[$id]:-0}" -ge "$INSTANCE_MAX_MEM_MB" ]; then
       log_instance "$id" "memory limit exceeded (${INSTANCE_RSS_MB[$id]} MiB >= ${INSTANCE_MAX_MEM_MB} MiB) — restarting"
+      declare -F _send_alert_webhook >/dev/null 2>&1 \
+        && _send_alert_webhook "$id" "oom" "Memory limit exceeded (${INSTANCE_RSS_MB[$id]} MiB >= ${INSTANCE_MAX_MEM_MB} MiB) — restarting" || true
       record_restart_instance "$id"
       continue
     fi
@@ -11896,6 +12891,8 @@ while true; do
     [[ "$threshold" =~ ^[0-9]+$ ]] || threshold=0
     if [ "$threshold" -gt 0 ] && [ "${INSTANCE_STALL_COUNT[$id]}" -ge "$threshold" ]; then
       log_instance "$id" "screen appears frozen — restarting"
+      declare -F _send_alert_webhook >/dev/null 2>&1 \
+        && _send_alert_webhook "$id" "freeze" "Screen pixel freeze detected (${INSTANCE_STALL_COUNT[$id]}/${threshold} identical frames) — restarting" || true
       # Reactive safety net for the chrome+Frigate-Birdseye MSE freeze:
       # if we're on that instance shape and the shim isn't already
       # active, re-probe Frigate and flip CHROME_VIA_JSMPEG=true when
@@ -11909,6 +12906,12 @@ while true; do
     fi
     if [ "${INSTANCE_FAIL_COUNT[$id]}" -ge "$HEALTH_RETRIES" ]; then
       log_instance "$id" "health-failure threshold reached — restarting"
+      case "${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}" in
+        rtsp://*|rtsps://*)
+          declare -F _send_alert_webhook >/dev/null 2>&1 \
+            && _send_alert_webhook "$id" "dead_rtsp" "RTSP stream health failed ${INSTANCE_FAIL_COUNT[$id]}/${HEALTH_RETRIES} consecutive checks — restarting" || true
+          ;;
+      esac
       INSTANCE_FAIL_COUNT[$id]=0
       record_restart_instance "$id"
       continue

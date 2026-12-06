@@ -6,21 +6,26 @@ This file is the asset inventory plus the refresh checklist.
 ## Current assets
 
 1. `docs/media/main-menu.png`
-   Top-level configuration menu. Shows both instances, the Frigate
-   helper summary, timing, service state, and the save/apply actions.
+   Top-level configuration menu (`v6.18.0`). Shows Quick-Start Presets,
+   both instances, Frigate helper, Home Assistant / MQTT, Alerts (Webhook),
+   timing, profile/logging, remote config sync, service state, Discover
+   Streams, `--doctor`, and the save/apply actions.
 
 2. `docs/media/service-menu.png`
-   The **Service** submenu — install / enable at boot / start / stop /
-   restart / view logs — all from inside the TUI. No CLI needed after
-   first launch.
+   The **Service** submenu — status / install / enable at boot / start /
+   stop / restart / view logs — all from inside the TUI. No CLI needed
+   after first launch.
 
 3. `docs/media/instance-edit.png`
-   The **Instance 1** editor. Same screen is reused for instance 2.
+   The **Instance 1** editor (mode, URL, `URL_LIST` playlist, rotation
+   interval, output, resolution, rotation). Same screen is reused for
+   instance 2.
 
 4. `docs/media/frigate-menu.png`
-   The **Frigate helper** submenu — dark mode, theme, Birdseye
-   auto-fill, the v6.11 *Chrome → JSMpeg (bypass MSE)* tristate
-   (auto / true / false), Birdseye grid size, auto-size margin.
+   The **Frigate helper** submenu — dark mode, colour theme, Birdseye
+   auto-fill, frameless UI (`FRIGATE_HIDE_CHROME`), *Chrome → JSMpeg
+   (bypass MSE)* tristate (`auto` / `true` / `false`), Frigate auth
+   (`:8971`), TLS setting, Birdseye grid size, and auto-size margin.
 
 5. `docs/media/kiosk-monitor-demo.gif`
    Short animation that cycles through main menu → service submenu →
@@ -73,40 +78,56 @@ sudo apt install wtype grim lxterminal whiptail
    sudo -v
    ```
 
-4. **Launch the TUI on the Pi desktop** (HDMI-A-1 by default):
+4. **Create a clean placeholder config and launch the TUI on the Pi desktop** (uses `--config /tmp/demo.conf` so your live `/etc/kiosk-monitor/kiosk-monitor.conf`, private LAN IPs, and credentials stay untouched):
    ```bash
+   cat > /tmp/demo.conf <<'CFG'
+   MODE="chrome"
+   URL="http://frigate.local:5000/#birdseye"
+   OUTPUT="HDMI-A-1"
+   MODE2="vlc"
+   URL2="rtsp://frigate.local:8554/front_door"
+   OUTPUT2="HDMI-A-2"
+   CHROME_VIA_JSMPEG="auto"
+   FRIGATE_HIDE_CHROME="true"
+   DISPLAY_OFF_AT="23:00"
+   DISPLAY_ON_AT="06:30"
+   INSTANCE_MAX_MEM_MB="1536"
+   MQTT_HOST="homeassistant.local"
+   CFG
+
    export XDG_RUNTIME_DIR=/run/user/$(id -u)
    export WAYLAND_DISPLAY=wayland-0
-   lxterminal --geometry=110x32 --command='sudo kiosk-monitor' &
+   lxterminal --geometry=110x32 --command='sudo kiosk-monitor --config /tmp/demo.conf --configure' &
    sleep 4
    ```
 
-5. **Capture each state** with `grim` and `wtype` for navigation:
+5. **Capture each state** with `grim` and `wtype` for navigation (adjust `HDMI-A-1` to your active output if needed; after closing each submenu, `whiptail` redraws the main menu with cursor at item `0`, `presets`):
    ```bash
    shots=/tmp/tui-shots && mkdir -p "$shots"
    grim -o HDMI-A-1 "$shots/main-menu.png"
 
-   # Navigate to "service" (5 Downs) and snap the submenu.
-   for _ in 1 2 3 4 5; do wtype -k Down; sleep 0.1; done
+   # Navigate to "service" (9 Downs from presets) and snap the submenu.
+   for _ in 1 2 3 4 5 6 7 8 9; do wtype -k Down; sleep 0.1; done
    wtype -k Return; sleep 1
    grim -o HDMI-A-1 "$shots/service-menu.png"
 
    wtype -k Escape; sleep 0.8
-   # Navigate to "instance1" (5 Ups) and snap the instance editor.
-   for _ in 1 2 3 4 5; do wtype -k Up; sleep 0.05; done
+   # Main menu redraws at "presets" (index 0); 1 Down reaches "instance1".
+   wtype -k Down; sleep 0.1
    wtype -k Return; sleep 1
    grim -o HDMI-A-1 "$shots/instance-edit.png"
 
-   wtype -k Escape; sleep 0.5
-   # Navigate to "frigate" (2 Downs) and snap the Frigate menu.
-   for _ in 1 2; do wtype -k Down; sleep 0.1; done
+   wtype -k Escape; sleep 0.8
+   # Main menu redraws at "presets" (index 0); 3 Downs reaches "frigate".
+   for _ in 1 2 3; do wtype -k Down; sleep 0.1; done
    wtype -k Return; sleep 1
    grim -o HDMI-A-1 "$shots/frigate-menu.png"
    ```
 
-6. **Restart the kiosk:**
+6. **Clean up and restart the kiosk:**
    ```bash
    pkill lxterminal
+   rm -f /tmp/demo.conf
    sudo systemctl start kiosk-monitor
    ```
 
@@ -139,26 +160,37 @@ sudo apt install wtype grim lxterminal whiptail
 - Keep the lxterminal font at 16pt and geometry at 110x32 so every
   screenshot has the same proportions.
 - Do not include personal hostnames, IPs, or camera credentials in the
-  captured URLs. The demo rig uses the Frigate Birdseye URL/stream
-  from the sample config; edit `/etc/kiosk-monitor/kiosk-monitor.conf`
-  to placeholders before capturing if you're documenting from a live
-  deployment.
+  captured URLs. Pass `--config /tmp/demo.conf` with clean placeholder
+  values (`frigate.local`, `homeassistant.local`) so you never need to
+  edit `/etc/kiosk-monitor/kiosk-monitor.conf` on a live deployment.
 - Re-run the crop + GIF build so every asset is regenerated consistently.
 
-## v6.11 refresh action item
+## v6.18.0 menu layout & refresh notes
 
-Two TUI changes in v6.11 invalidate the current captures:
+The `v6.18.0` main menu (`_tui_main_menu`) has 17 entries in this order
+(0-indexed from the top):
 
-1. The Frigate helper submenu gained a new entry: *Chrome → JSMpeg
-   (bypass MSE)* with an auto/true/false picker. The current
-   `frigate-menu.png` (captured 2026-04) does not show it.
-2. The main menu gained a new entry: *Run read-only diagnostic checks
-   (--doctor)* between Discover and Editor. The current
-   `main-menu.png` does not show it, and the cursor-offset comments in
-   the capture recipe still match (the new entry lands after the
-   service entry, so the 5-down/5-up paths to service and instance1
-   are unchanged).
+0. `presets` — **Quick-Start Presets** (10 templates: NVR / Dashboard / Signage / Fleet)
+1. `instance1` — **Instance 1** (including `URL_LIST` playlist & rotation interval)
+2. `instance2` — **Instance 2**
+3. `frigate` — **Frigate helper** (Dark mode, Colour theme, Birdseye auto-fill, frameless `FRIGATE_HIDE_CHROME`, `CHROME_VIA_JSMPEG`, `:8971` auth, TLS, grid size, margin)
+4. `mqtt` — **Home Assistant / MQTT**
+5. `alerts` — **Alerts (Webhook)**
+6. `timing` — **Timing & restart thresholds**
+7. `profile` — **Profile / logging / VLC options**
+8. `remote` — **Remote config sync**
+9. `service` — **Service**
+10. `discover` — **Discover Frigate / go2rtc RTSP streams**
+11. `doctor` — **Run read-only diagnostic checks (`--doctor`)**
+12. `editor` — **Open config in `$EDITOR`**
+13. `reload` — **Reload config file**
+14. `apply` — **Save and restart the service**
+15. `save` — **Save changes and exit**
+16. `quit` — **Discard changes and exit**
 
-The capture recipe above and `record-tui.sh` have been updated for the
-post-v6.11 menu layout. Re-run the recipe on the next available Pi 5 +
-v6.11 deployment to regenerate the four PNGs and the GIF.
+Capture tip: always launch with `sudo kiosk-monitor --config /tmp/demo.conf --configure`
+so live `/etc/kiosk-monitor/kiosk-monitor.conf` stays untouched and no private
+LAN IPs or credentials appear in the terminal. The four PNGs and
+`kiosk-monitor-demo.gif` were regenerated for `v6.18.0` using this layout;
+if you use the optional `record-tui.sh` asciinema helper instead of `grim`,
+update its cursor-down counts to match the 17-entry order above.

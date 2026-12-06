@@ -151,6 +151,7 @@ jobs:
           cp kiosk-monitor.bash-completion "dist/kiosk-monitor-${REF_NAME}.bash-completion"
           chmod 0755 "dist/kiosk-monitor-${REF_NAME}.sh"
           ./packaging/build-deb.sh --version "${REF_NAME#v}" --output "dist/kiosk-monitor-${REF_NAME}-all.deb"
+          cp "dist/kiosk-monitor-${REF_NAME}-all.deb" "dist/kiosk-monitor-all.deb"
           dpkg-deb --info "dist/kiosk-monitor-${REF_NAME}-all.deb"
           dpkg-deb --contents "dist/kiosk-monitor-${REF_NAME}-all.deb"
           (
@@ -161,6 +162,7 @@ jobs:
               "kiosk-monitor-${REF_NAME}.service" \
               "kiosk-monitor-${REF_NAME}.bash-completion" \
               "kiosk-monitor-${REF_NAME}-all.deb" \
+              "kiosk-monitor-all.deb" \
               > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
@@ -197,4 +199,5 @@ jobs:
             dist/kiosk-monitor-${{ github.ref_name }}.service
             dist/kiosk-monitor-${{ github.ref_name }}.bash-completion
             dist/kiosk-monitor-${{ github.ref_name }}-all.deb
+            dist/kiosk-monitor-all.deb
             dist/SHA256SUMS

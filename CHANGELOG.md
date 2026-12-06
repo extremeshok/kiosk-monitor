@@ -4,6 +4,112 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.18.0] — 2026-12-06
+
+### Added
+
+- **Direct CLI Remote Control & Live Screenshots (`--display`, `--next`, `--navigate`, `--screenshot`)**:
+  - `--display on|off`: toggles display power immediately via the running
+    watchdog (`display_on`/`display_off` queued with `SIGUSR1` wakeup so
+    manual overrides cooperate cleanly with `DISPLAY_OFF_AT`/`DISPLAY_ON_AT`),
+    or falls back directly to `wlopm --on/--off` (Wayland) /
+    `xset dpms force on/off` (X11) when the watchdog is stopped.
+  - `--next [1|2|all]`: advances active Chromium playlists immediately via
+    loopback Chrome DevTools Protocol (default `1`; exits non-zero if the
+    watchdog is not running).
+  - `--navigate [1|2] URL [--duration SEC]`: navigates an active Chromium
+    display in-place via loopback CDP with an optional `1..86400` s timed
+    popup that returns automatically to the previous URL; enables
+    loopback-only CDP on demand (`_INSTANCE_CLI_CDP`) if a single-URL
+    Chromium instance lacked `DevToolsActivePort`.
+  - `--screenshot [1|2] [-o PATH | --output PATH]`: captures a live PNG of
+    the connected output via `grim` (Wayland) or `import`/`maim` output crop
+    (X11) and prints the saved path (default
+    `/tmp/kiosk-monitor-screen-<id>.png`).
+  - Added `STATE_PID` emission in `write_runtime_state()` and watchdog PID
+    resolution (`_find_watchdog_pid()` with `systemctl MainPID`/`pgrep`
+    fallback), making all four subcommands scriptable from SSH, `cron`, Home
+    Assistant `shell_command`, or Stream Deck without needing MQTT.
+- **Alert Webhooks (`ALERT_WEBHOOK_*`, local-only)**:
+  - Added non-blocking, per-`(instance, event)` rate-limited fault
+    notifications with 5 local-only config knobs: `ALERT_WEBHOOK_URL`,
+    `ALERT_WEBHOOK_FORMAT` (`auto` | `json` | `ntfy` | `discord` | `slack`),
+    `ALERT_WEBHOOK_AUTH_FILE`, `ALERT_COOLDOWN` (default `900` s; `0`
+    disables), and `ALERT_WEBHOOK_ALLOW_INSECURE_HTTP` (default `false`).
+  - Auto-detects `ntfy` (`ntfy.sh` or `/ntfy` path with `Title`/`Priority`/
+    `Tags` headers), `discord` (`discord(app).com/api/webhooks`), `slack`
+    (`hooks.slack.com`), or structured generic `json` payloads (`source`,
+    `version`, `host`, `timestamp`, `instance`, `mode`, `output`, `event`,
+    `message`), firing asynchronously on restart-storm `backoff`, `oom`
+    restarts, sustained `output_disconnected`, `no_window`, `dead_rtsp`, and
+    pixel `freeze` restarts.
+  - Added redacted `alerts` reporting in `--status` and `--status --json`,
+    `_doctor_check_alerts()` in `--doctor` (URL hygiene +
+    `ALERT_WEBHOOK_AUTH_FILE` readability and `0600` check), an **Alerts
+    (Webhook)** submenu in `sudo kiosk-monitor` (`--configure`), and an
+    **Alert Webhooks** card in the GitHub Pages Config & Install Builder.
+- **Stable Versionless `.deb` Release Asset**:
+  - Updated `.github/workflows/release.yml` to publish a versionless
+    `kiosk-monitor-all.deb` asset alongside `kiosk-monitor-<tag>-all.deb`
+    (both verified in `SHA256SUMS`), enabling stable
+    `releases/latest/download/kiosk-monitor-all.deb` install commands across
+    [`README.md`](README.md), [`docs/cloud-init.md`](docs/cloud-init.md), and
+    [`site/index.html`](site/index.html).
+- **Refreshed `v6.18.0` TUI Screenshots, Demo GIF, Man Page & Tests**:
+  - Regenerated authentic Raspberry Pi OS trixie (`labwc` + `lxterminal` +
+    `whiptail`) screenshots (`docs/media/main-menu.png`, `service-menu.png`,
+    `instance-edit.png`, `frigate-menu.png`) and
+    `docs/media/kiosk-monitor-demo.gif` from `v6.18.0` using a clean
+    placeholder config, and updated [`docs/media/README.md`](docs/media/README.md)
+    for the current 17-entry main menu layout.
+  - Synced `kiosk-monitor.conf.sample`, `kiosk-monitor.bash-completion`,
+    `packaging/kiosk-monitor.1`, and `usage()`, and added offline test
+    coverage (`tests/test_v618_cli_alerts.sh`).
+
+### Fixed
+
+- **GitHub Pages Mobile & Desktop Layout (`site/index.html`)**:
+  - Fixed horizontal overflow on mobile viewports (`390×844`) across hero
+    and responsive grids (`minmax(0, 1fr)` and `min-width: 0`) with a
+    horizontally scrollable hero quick-install command pill and stacked
+    full-width Copy button.
+  - Fixed mobile Config Builder output-tab clipping by tightening tab labels
+    (`1. Quick Install`, `2. Config`, `3. cloud-init`) with wrapping on
+    narrow viewports.
+  - Balanced the Guides grid with an 8th card (**Remote Control CLI & Alert
+    Webhooks**) in a responsive `4` / `2` / `1` column grid (zero orphan
+    cards) and removed lazy loading from the TUI demo GIF.
+  - Kept all 5 desktop hero CTAs and the Config Builder output toolbar on
+    single rows (`1440×900` and `1280×800`), prevented code-viewport
+    horizontal overflow, and added `scroll-margin-top` so section anchor
+    jumps clear the sticky topbar.
+
+### Security
+
+- **Hard-denied `ALERT_*` keys in remote fleet config**: All 5 `ALERT_*`
+  variables are local-only and rejected by `_parse_remote_config()` /
+  `_apply_remote_parsed_file()` (both `KEY=VALUE` and JSON overlays),
+  preventing remote payloads from redirecting alerts or leaking host
+  telemetry.
+- **No-redirect auth & HTTPS enforcement for alert webhooks**:
+  `ALERT_WEBHOOK_URL` enforces HTTPS by default (`--proto =https
+  --proto-redir =https`), never inherits `IGNORE_TLS_ERRORS=true`, sends
+  both the webhook URL and `ALERT_WEBHOOK_AUTH_FILE` headers via `curl -K -`
+  stdin rather than process `argv`, and disables HTTP redirects
+  (`--max-redirs 0`) whenever `ALERT_WEBHOOK_AUTH_FILE` is configured.
+- **Symlink-safe `0600` screenshots**: `--screenshot` refuses symlinked or
+  directory output paths and writes atomically through a `0600` temporary
+  file (`umask 077 && mktemp` + `mv -f`).
+- **Isolated local CLI command queue (`kiosk-monitor-cli.cmd`)**: Local
+  `--display`, `--next`, and `--navigate` commands queue under `flock` into
+  a dedicated `0600` `kiosk-monitor-cli.cmd` file separate from
+  `kiosk-monitor-mqtt.cmd`, allowing local CLI control even when
+  `MQTT_HOST=""` or `MQTT_ALLOW_COMMANDS=false` without relaxing
+  `MQTT_ALLOW_COMMANDS` / `MQTT_NAVIGATE_ALLOWED_HOSTS` checks on MQTT
+  commands. `--navigate` validates `http://`/`https://` schemes and rejects
+  unsafe URLs (`file://`, `javascript:`, `chrome://`, `data:`, control
+  characters, leading `-`) and out-of-range durations.
+
 ## [6.17.0] — 2026-12-06
 
 ### Added

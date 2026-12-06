@@ -47,6 +47,7 @@ A three-line `chromium --kiosk` autostart script works until the first network h
 | Chromium **memory-leak RSS guard** + daily recycle | **Yes** | No (OOM hangs SSH) | No | No |
 | Scheduled screen power (`wlopm` / DPMS, layout-safe) | **Yes** | Manual | Manual | Partial |
 | Multi-NVR `--discover-streams` & Frigate 0.14–0.18+ helper | **Built-in** | No | No | No |
+| Remote CLI (`--display`, `--next`, `--navigate`, `--screenshot`) & **Alert Webhooks** | **Built-in** (`ntfy` / Discord / Slack / JSON) | No | No | No |
 | Interactive TUI (10 presets) + `--doctor` + `--status --json` | **Yes** | No | Web config | Config / MQTT |
 
 ## How it works
@@ -59,7 +60,7 @@ flowchart LR
   D2 --> C2["Per-output checks: pixel freeze, HTTP/RTSP probe, window placement, RSS MiB"]
   C1 -->|frozen / dead / OOM| R1["Restart display 1 only"]
   C2 -->|frozen / dead / OOM| R2["Restart display 2 only"]
-  WD --> ST["--status --json · HA MQTT · --doctor · journald"]
+  WD --> ST["--status --json · HA MQTT · Alerts · --doctor · journald"]
 ```
 
 ---
@@ -89,11 +90,11 @@ curl -fsSL https://raw.githubusercontent.com/extremeshok/kiosk-monitor/main/kios
 ```
 
 ### Debian / Raspberry Pi OS `.deb` package
-Prefer a version-pinned `.deb` package (includes `/usr/local/bin/kiosk-monitor`, bash completion, sample config, and `man kiosk-monitor`)? Download from [GitHub Releases](https://github.com/extremeshok/kiosk-monitor/releases/latest) and install via `apt`:
+Prefer a `.deb` package (includes `/usr/local/bin/kiosk-monitor`, bash completion, sample config, and `man kiosk-monitor`)? Download the latest release from [GitHub Releases](https://github.com/extremeshok/kiosk-monitor/releases/latest) (version-pinned `kiosk-monitor-vX.Y.Z-all.deb` files and `SHA256SUMS` are also attached to every release) and install via `apt`:
 
 ```bash
-curl -fsSLO https://github.com/extremeshok/kiosk-monitor/releases/download/v6.17.0/kiosk-monitor-v6.17.0-all.deb
-sudo apt install ./kiosk-monitor-v6.17.0-all.deb
+curl -fsSLO https://github.com/extremeshok/kiosk-monitor/releases/latest/download/kiosk-monitor-all.deb
+sudo apt install ./kiosk-monitor-all.deb
 sudo kiosk-monitor --install --mode chrome --url "http://frigate.local:5000/#birdseye"
 ```
 
@@ -123,12 +124,19 @@ sudo kiosk-monitor --remove [--purge]          # remove binaries; --purge also d
 sudo kiosk-monitor --reconfig                  # re-write kiosk-monitor.conf with every supported option (alias: --reconfigure)
 kiosk-monitor --status [--json]                # show instance config, live runtime health + RSS, and service status
 kiosk-monitor --doctor                         # read-only environment, Frigate, labwc rc.xml, and stream diagnostics
+kiosk-monitor --display on|off                 # toggle display power via watchdog (or wlopm/DPMS directly if stopped)
+kiosk-monitor --next [1|2|all]                 # advance active Chrome playlist slide immediately (default: 1)
+kiosk-monitor --navigate [1|2] URL [--duration SEC]
+                                               # navigate active Chrome display via loopback CDP (optional timed auto-return)
+kiosk-monitor --screenshot [1|2] [-o PATH]     # capture live PNG of display output (default: /tmp/kiosk-monitor-screen-<id>.png)
 kiosk-monitor --discover-streams URL [--rtsp-port PORT] [--user USER] [--password PASS] \
                                      [--api-key KEY | --api-key-file PATH] [--insecure]
                                                # probe Frigate, go2rtc, MediaMTX, Viseron, or UniFi Protect
                                                # and print WebUI views + RTSP stream URLs
 kiosk-monitor --version
 ```
+
+`--display`, `--next`, `--navigate`, and `--screenshot` work cleanly from SSH, `cron`, Home Assistant `shell_command`, or a Stream Deck **without needing MQTT**. Live control commands queue into an isolated `0600` `kiosk-monitor-cli.cmd` file and wake the watchdog immediately via `SIGUSR1` (so they work even when `MQTT_HOST=""` or `MQTT_ALLOW_COMMANDS=false`), `--display` falls back directly to `wlopm` / `xset dpms` when the watchdog is stopped, and `--screenshot` writes atomically (`0600`, refusing symlink targets).
 
 Global options accepted before or after any subcommand:
 - `--config PATH` — use an alternate config file instead of `/etc/kiosk-monitor/kiosk-monitor.conf`.
@@ -142,7 +150,7 @@ Global options accepted before or after any subcommand:
 
 ![kiosk-monitor TUI walkthrough](docs/media/kiosk-monitor-demo.gif)
 
-Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu includes **10 Quick-Start Presets** (Frigate NVR, Home Assistant, UniFi Protect, go2rtc, MediaMTX, Blue Iris UI3, Viseron / Scrypted, Grafana / NOC TV, Rotating Signage Playlist, and Remote-Managed Fleet), both display instances (including `URL_LIST` playlists), `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Home Assistant / MQTT**, **Remote config sync**, **Discover Streams**, timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
+Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu includes **10 Quick-Start Presets** (Frigate NVR, Home Assistant, UniFi Protect, go2rtc, MediaMTX, Blue Iris UI3, Viseron / Scrypted, Grafana / NOC TV, Rotating Signage Playlist, and Remote-Managed Fleet), both display instances (including `URL_LIST` playlists), `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Home Assistant / MQTT**, **Alerts (Webhook)**, **Remote config sync**, **Discover Streams**, timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
 
 | Main menu | Service submenu |
 | --- | --- |
@@ -170,6 +178,8 @@ See [**docs/media/README.md**](docs/media/README.md) for how these screenshots a
 
 ### Stability, Power & Telemetry
 - **Home Assistant MQTT Auto-Discovery & Remote Control** — pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` packages; off when `MQTT_HOST` is blank) registers a native HA device with per-display Status & Memory sensors, a motion-triggered **Display Power** switch (`wlopm` / DPMS), **Restart** & **Next Slide** buttons, and **doorbell / person-detection live camera popups** (`cmd/navigate` over loopback CDP with automatic return to your dashboard). See [**docs/home-assistant-guide.md**](docs/home-assistant-guide.md).
+- **Direct CLI remote control & live screenshots** — `--display on|off`, `--next [1|2|all]`, `--navigate [1|2] URL [--duration SEC]`, and `--screenshot [1|2] [-o PATH]` deliver sub-second display power control, playlist advances, timed URL popups, and atomic `0600` PNG captures over SSH, `cron`, Home Assistant `shell_command`, or Stream Deck without needing MQTT.
+- **Alert Webhooks (`ALERT_WEBHOOK_*`)** — non-blocking, per-`(instance, event)` rate-limited fault alerts to **ntfy**, **Discord**, **Slack**, or generic **JSON** endpoints (`ALERT_WEBHOOK_FORMAT=auto|json|ntfy|discord|slack`) on restart-storm backoff, OOM restarts, sustained HDMI disconnects, dead RTSP / `no-window`, and pixel-freeze restarts. Local-only (hard-denied in `REMOTE_CONFIG_URL`), HTTPS-enforced by default, with `0600` auth headers passed over stdin (`--max-redirs 0`).
 - **OOM & memory-leak guard** — `INSTANCE_MAX_MEM_MB` monitors each instance's `/proc` process-tree RSS and cleanly restarts only the leaking browser before the kernel OOM-killer can hang SSH; `SERVICE_MEMORY_MAX` adds optional systemd `MemoryMax=` + `OOMPolicy=continue`.
 - **Scheduled daily recycle & display power** — `RESTART_SCHEDULE="04:00"` recycles displays cleanly (staggered on dual-HDMI); `DISPLAY_OFF_AT` / `DISPLAY_ON_AT` powers screens off overnight via `wlopm` (preserving Wayland layout) or `xset dpms` without false alarms.
 - **Hardware video decode preserved** — merges distro Chromium flags (`/etc/chromium.d/*`) with modern `AcceleratedVideo*` and `Vaapi*` features, disables kiosk background throttling/autoplay pauses, passes `--no-memcheck` on low-RAM boards, and hardens VLC live RTSP playback (`--rtsp-tcp`, `--clock-jitter=0`, `--clock-synchro=0`).
@@ -326,6 +336,17 @@ Pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` dependencies). Al
 | `MQTT_ALLOW_COMMANDS` | `false` runs in read-only telemetry mode (does not subscribe to `cmd/#` or expose switches/buttons) | `true` |
 | `MQTT_ALLOW_NAVIGATE` | `false` disables remote `cmd/navigate` while keeping display power, restart, and next-slide controls | `true` |
 | `MQTT_NAVIGATE_ALLOWED_HOSTS` | Optional comma-separated exact hostname/IP allowlist for `cmd/navigate` (e.g. `frigate.local,192.168.1.50`) | *(blank)* |
+
+### Alert Webhooks (`ALERT_*`, local-only)
+Non-blocking fault notifications fired asynchronously on restart-storm `backoff`, `oom` restarts, sustained `output_disconnected`, `no_window`, `dead_rtsp`, and pixel `freeze` restarts. All 5 `ALERT_*` keys are local-only (hard-denied in `REMOTE_CONFIG_URL` payloads) and never inherit `IGNORE_TLS_ERRORS`.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `ALERT_WEBHOOK_URL` | HTTPS webhook URL (`ntfy`, Discord, Slack, or generic JSON; blank disables alerts) | *(blank)* |
+| `ALERT_WEBHOOK_FORMAT` | Payload format: `auto` (detects `ntfy.sh` / `/ntfy`, Discord, Slack, else JSON), `json`, `ntfy`, `discord`, or `slack` | `auto` |
+| `ALERT_WEBHOOK_AUTH_FILE` | Optional `0600` file with HTTP header lines (e.g. `Authorization: Bearer ...`), passed via `curl -K -` stdin with redirects disabled (`--max-redirs 0`) | *(blank)* |
+| `ALERT_COOLDOWN` | Minimum seconds between repeated alerts per `(instance, event)` key (`0` disables cooldown) | `900` |
+| `ALERT_WEBHOOK_ALLOW_INSECURE_HTTP` | `true` permits plain `http://` webhook URLs (default enforces HTTPS-only and never inherits `IGNORE_TLS_ERRORS`) | `false` |
 
 ### Boot readiness
 | Variable | Description | Default |
