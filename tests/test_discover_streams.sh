@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
 # Tests for --discover-streams:
-#   - Probe order: /api/go2rtc/streams -> /api/config -> /api/streams
+#   - Probe order: Frigate (/api/go2rtc/streams -> /api/config) -> standalone go2rtc
+#     (/api/streams + /api/config YAML) -> MediaMTX (/v3/paths/list + /v3/config/global/get)
+#     -> Viseron (/api/v1/cameras) -> UniFi Protect Integration API
 #   - --rtsp-port override & Docker port-mapping note (exempting 80/443/5000/8971)
 #   - WebUI views (/#birdseye, /?group=<Name>, /#<cam>) + /api/version
 #   - RTSP credentials, masked '*' password guard, birdseye.restream + idle_heartbeat_fps notes
 #   - Authenticated HTTPS :8971 (--user/--password/--insecure), HTTP 401 & TLS error hints
+#   - Secret hygiene: Basic Auth and X-API-KEY passed via curl -K - stdin (never argv)
 
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"; _summary' EXIT
+ARGV_LOG="$TMPDIR/curl-argv.log"
+STDIN_LOG="$TMPDIR/curl-stdin.log"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
 
 cat >"$TMPDIR/curl" <<EOF
 #!/usr/bin/env bash
 url=\${@: -1}
-has_w=0; has_k=0; has_csrf=0; is_post=0; cookie_jar=""; cookie_read=""
+printf '%s\n' "\$*" >> "$ARGV_LOG"
+has_w=0; has_k=0; has_csrf=0; is_post=0; has_k_stdin=0; cookie_jar=""; cookie_read=""
 prev=""
 for arg in "\$@"; do
   case "\$prev" in
     -c) cookie_jar="\$arg" ;;
     -b) cookie_read="\$arg" ;;
+    -K|--config) [ "\$arg" = "-" ] && has_k_stdin=1 ;;
   esac
   case "\$arg" in
     -w) has_w=1 ;;
@@ -30,6 +39,11 @@ for arg in "\$@"; do
   esac
   prev="\$arg"
 done
+cfg_stdin=""
+if [ "\$has_k_stdin" -eq 1 ]; then
+  cfg_stdin=\$(cat)
+  printf 'URL=%s\n%s\n---\n' "\$url" "\$cfg_stdin" >> "$STDIN_LOG"
+fi
 
 case "\$url" in
   # Frigate with /api/go2rtc/streams populated
@@ -111,6 +125,83 @@ case "\$url" in
   http://test-go2rtc-direct/api/go2rtc/streams) exit 22 ;;
   http://test-go2rtc-direct/api/config)         exit 22 ;;
   http://test-go2rtc-direct/api/streams)        cat "$FIXTURES_DIR/go2rtc-api-streams.json" ;;
+  # Standalone go2rtc with custom rtsp.listen, api.base_path, and Basic Auth via -K -
+  http://test-go2rtc-custom:1984/api/streams)
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'user = "g2user:g2s3cr3t"'* ]]; then
+      printf '{"front_door":{},"back_yard":{},"garage":{}}\n'
+      exit 0
+    fi
+    [ "\$has_w" -eq 1 ] && { printf '401'; exit 0; }
+    exit 22 ;;
+  http://test-go2rtc-custom:1984/api/config)
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'user = "g2user:g2s3cr3t"'* ]]; then
+      printf 'rtsp:\n  listen: ":8555"\napi:\n  base_path: "/go2rtc"\n'
+      exit 0
+    fi
+    [ "\$has_w" -eq 1 ] && { printf '401'; exit 0; }
+    exit 22 ;;
+  # Standalone go2rtc with single camera (no multi-camera grid)
+  http://test-go2rtc-single:1984/api/streams)   printf '{"only_cam":{}}\n' ;;
+  http://test-go2rtc-single:1984/api/config)    printf 'rtsp:\n  listen: "tcp://0.0.0.0:9554"\n' ;;
+  # MediaMTX with custom ports & WebRTC/RTSP/HLS
+  http://test-mediamtx:9997/v3/paths/list)
+    printf '{"items":[{"name":"cam1","ready":true},{"name":"cam2","ready":false}]}\n' ;;
+  http://test-mediamtx:9997/v3/config/global/get)
+    printf '{"rtspAddress":":8555","webrtcAddress":":8890","hlsAddress":":8880","rtspEncryption":"no","webrtcEncryption":false,"hlsEncryption":false}\n' ;;
+  # MediaMTX with Basic Auth via -K - and strict RTSPS/HTTPS encryption
+  http://test-mediamtx-auth:9997/v3/paths/list)
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'user = "mtx:mtxs3cr3t"'* ]]; then
+      printf '{"items":[{"name":"lobby","ready":true}]}\n'
+      exit 0
+    fi
+    [ "\$has_w" -eq 1 ] && { printf '401'; exit 0; }
+    exit 22 ;;
+  http://test-mediamtx-auth:9997/v3/config/global/get)
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'user = "mtx:mtxs3cr3t"'* ]]; then
+      printf '{"rtspAddress":":8322","webrtcAddress":":8889","hlsAddress":":8888","rtspEncryption":"strict","webrtcEncryption":true,"hlsEncryption":true}\n'
+      exit 0
+    fi
+    exit 22 ;;
+  # MediaMTX with empty paths list
+  http://test-mediamtx-empty:9997/v3/paths/list) printf '{"items":[]}\n' ;;
+  # MediaMTX with API disabled on :9997 (connection refused)
+  http://test-mediamtx-off:9997/*) exit 7 ;;
+  # Viseron
+  http://test-viseron:8888/api/v1/cameras)
+    printf '{"front_door":{"name":"Front Door"},"driveway":{"name":"Driveway"}}\n' ;;
+  # UniFi Protect Integration API (requires -k and X-API-KEY via -K -)
+  https://test-unifi.local/proxy/protect/integration/v1/cameras)
+    [ "\$has_k" -eq 1 ] || exit 60
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'header = "X-API-KEY: unifi-s3cr3t-key-99"'* ]]; then
+      printf '[{"id":"cam-front-1","name":"Front Porch"},{"id":"cam-yard-2","name":"Back Yard"}]\n'
+      exit 0
+    fi
+    [ "\$has_w" -eq 1 ] && { printf '401'; exit 0; }
+    exit 22 ;;
+  https://test-unifi.local/proxy/protect/integration/v1/cameras/cam-front-1/rtsps-stream)
+    [ "\$has_k" -eq 1 ] || exit 60
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'header = "X-API-KEY: unifi-s3cr3t-key-99"'* ]]; then
+      printf '{"high":"rtsps://192.168.1.10:7441/FrontHighTok123?enableSrtp","medium":"rtsps://192.168.1.10:7441/FrontMedTok456?enableSrtp"}\n'
+      exit 0
+    fi
+    exit 22 ;;
+  https://test-unifi.local/proxy/protect/integration/v1/cameras/cam-yard-2/rtsps-stream)
+    [ "\$has_k" -eq 1 ] || exit 60
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'header = "X-API-KEY: unifi-s3cr3t-key-99"'* ]]; then
+      printf '{"high":"rtsps://192.168.1.10:7441/YardHighTok789?enableSrtp"}\n'
+      exit 0
+    fi
+    exit 22 ;;
+  https://test-unifi-empty.local/proxy/protect/integration/v1/cameras)
+    [ "\$has_k" -eq 1 ] || exit 60
+    if [ "\$has_k_stdin" -eq 1 ] && [[ "\$cfg_stdin" == *'header = "X-API-KEY: unifi-s3cr3t-key-99"'* ]]; then
+      printf '[{"id":"cam-disabled","name":"Disabled Cam"}]\n'
+      exit 0
+    fi
+    exit 22 ;;
+  https://test-unifi-empty.local/proxy/protect/integration/v1/cameras/cam-disabled/rtsps-stream)
+    [ "\$has_k" -eq 1 ] || exit 60
+    printf '{}\n' ;;
   # Completely down host
   http://test-down/api/go2rtc/streams|http://test-down/api/config|http://test-down/api/streams) exit 7 ;;
   # Frigate with birdseye.restream=false
@@ -316,3 +407,148 @@ assert_match 'freeze-free' "$LAST_STDOUT"
 test_case "birdseye NOTE: absent when fixture has no birdseye block"
 run_kiosk --discover-streams http://test-frigate-proxy
 assert_no_match 'birdseye.restream is currently' "$LAST_STDOUT"
+
+# ---- v6.16.0: standalone go2rtc custom config, base_path, Basic Auth ----
+
+test_case "go2rtc standalone: parses custom rtsp.listen, api.base_path, Basic Auth via -K -, single & grid stream.html"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
+run_kiosk --discover-streams http://test-go2rtc-custom:1984 --user g2user --password g2s3cr3t
+assert_eq "0" "$LAST_RC"
+assert_match 'go2rtc detected at test-go2rtc-custom:1984' "$LAST_STDOUT"
+assert_match 'RTSP port: 8555  \[rtsp\.listen in go2rtc /api/config\]' "$LAST_STDOUT"
+assert_match 'rtsp://test-go2rtc-custom:8555/back_yard' "$LAST_STDOUT"
+assert_match 'rtsp://test-go2rtc-custom:8555/front_door' "$LAST_STDOUT"
+assert_match 'rtsp://test-go2rtc-custom:8555/garage' "$LAST_STDOUT"
+assert_match 'http://test-go2rtc-custom:1984/go2rtc/stream\.html\?src=front_door&mode=webrtc,mse' "$LAST_STDOUT"
+assert_match 'go2rtc multi-camera grid' "$LAST_STDOUT"
+assert_match 'http://test-go2rtc-custom:1984/go2rtc/stream\.html\?src=back_yard&src=front_door&src=garage&mode=webrtc,mse&width=50%' "$LAST_STDOUT"
+# Password must travel via curl -K - stdin and never appear in argv.
+assert_no_match 'g2s3cr3t' "$(cat "$ARGV_LOG")"
+assert_match 'user = "g2user:g2s3cr3t"' "$(cat "$STDIN_LOG")"
+
+test_case "go2rtc standalone: single camera omits multi-camera grid and parses tcp:// rtsp.listen"
+run_kiosk --discover-streams http://test-go2rtc-single:1984
+assert_eq "0" "$LAST_RC"
+assert_match 'http://test-go2rtc-single:1984/stream\.html\?src=only_cam&mode=webrtc,mse' "$LAST_STDOUT"
+assert_no_match 'go2rtc multi-camera grid' "$LAST_STDOUT"
+assert_match 'rtsp://test-go2rtc-single:9554/only_cam' "$LAST_STDOUT"
+
+test_case "go2rtc standalone: missing Basic Auth reports HTTP 401 hint"
+run_kiosk --discover-streams http://test-go2rtc-custom:1984
+assert_eq "1" "$LAST_RC"
+assert_match 'HTTP 401 Authentication required' "$LAST_STDERR"
+
+# ---- v6.16.0: MediaMTX backend -----------------------------------------
+
+test_case "MediaMTX: discovers RTSP, WebRTC kiosk URL, and HLS using /v3/config/global/get ports"
+run_kiosk --discover-streams http://test-mediamtx:9997
+assert_eq "0" "$LAST_RC"
+assert_match 'MediaMTX detected at test-mediamtx:9997 \(via /v3/paths/list\)' "$LAST_STDOUT"
+assert_match 'http://test-mediamtx:8890/cam1\?controls=false&muted=true&autoplay=true' "$LAST_STDOUT"
+assert_match 'http://test-mediamtx:8890/cam2\?controls=false&muted=true&autoplay=true' "$LAST_STDOUT"
+assert_match 'rtsp://test-mediamtx:8555/cam1' "$LAST_STDOUT"
+assert_match 'rtsp://test-mediamtx:8555/cam2' "$LAST_STDOUT"
+assert_match 'http://test-mediamtx:8880/cam1/index\.m3u8' "$LAST_STDOUT"
+assert_match 'MODE="chrome"' "$LAST_STDOUT"
+assert_match 'MODE="vlc"' "$LAST_STDOUT"
+
+test_case "MediaMTX: supports Basic Auth via -K - and TLS encryption flags"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
+run_kiosk --discover-streams http://test-mediamtx-auth:9997 --user mtx --password mtxs3cr3t
+assert_eq "0" "$LAST_RC"
+assert_match 'https://test-mediamtx-auth:8889/lobby\?controls=false&muted=true&autoplay=true' "$LAST_STDOUT"
+assert_match 'rtsps://test-mediamtx-auth:8322/lobby' "$LAST_STDOUT"
+assert_match 'https://test-mediamtx-auth:8888/lobby/index\.m3u8' "$LAST_STDOUT"
+assert_no_match 'mtxs3cr3t' "$(cat "$ARGV_LOG")"
+assert_match 'user = "mtx:mtxs3cr3t"' "$(cat "$STDIN_LOG")"
+
+test_case "MediaMTX: --rtsp-port overrides discovered rtspAddress"
+run_kiosk --discover-streams http://test-mediamtx:9997 --rtsp-port 18554
+assert_eq "0" "$LAST_RC"
+assert_match 'rtsp://test-mediamtx:18554/cam1' "$LAST_STDOUT"
+
+test_case "MediaMTX: empty paths list returns exit 1"
+run_kiosk --discover-streams http://test-mediamtx-empty:9997
+assert_eq "1" "$LAST_RC"
+assert_match 'no paths configured' "$LAST_STDOUT"
+
+test_case "MediaMTX: unreachable :9997 prints api: yes mediamtx.yml hint"
+run_kiosk --discover-streams http://test-mediamtx-off:9997
+assert_eq "1" "$LAST_RC"
+assert_match 'MediaMTX hint' "$LAST_STDERR"
+assert_match 'api: yes' "$LAST_STDERR"
+assert_match 'mediamtx\.yml' "$LAST_STDERR"
+
+# ---- v6.16.0: Viseron backend ------------------------------------------
+
+test_case "Viseron: discovers /live view and camera list via /api/v1/cameras"
+run_kiosk --discover-streams http://test-viseron:8888
+assert_eq "0" "$LAST_RC"
+assert_match 'Viseron detected at test-viseron:8888 \(via /api/v1/cameras\)' "$LAST_STDOUT"
+assert_match 'http://test-viseron:8888/live' "$LAST_STDOUT"
+assert_match 'driveway \(Driveway\)' "$LAST_STDOUT"
+assert_match 'front_door \(Front Door\)' "$LAST_STDOUT"
+assert_match 'URL="http://test-viseron:8888/live"' "$LAST_STDOUT"
+
+# ---- v6.16.0: UniFi Protect Integration API ----------------------------
+
+test_case "UniFi Protect: --api-key passes X-API-KEY via -K - stdin (never argv) and prints rtsps:// + VLC rtsp://:7447"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
+run_kiosk --discover-streams https://test-unifi.local --api-key unifi-s3cr3t-key-99 --insecure
+assert_eq "0" "$LAST_RC"
+assert_match 'UniFi Protect detected at test-unifi\.local \(Integration API\)' "$LAST_STDOUT"
+assert_match 'https://test-unifi\.local/protect/liveview' "$LAST_STDOUT"
+assert_match 'rtsp://192\.168\.1\.10:7447/FrontHighTok123' "$LAST_STDOUT"
+assert_match 'rtsp://192\.168\.1\.10:7447/FrontMedTok456' "$LAST_STDOUT"
+assert_match 'rtsp://192\.168\.1\.10:7447/YardHighTok789' "$LAST_STDOUT"
+assert_match 'rtsps://192\.168\.1\.10:7441/FrontHighTok123\?enableSrtp' "$LAST_STDOUT"
+assert_match 'rtsps://192\.168\.1\.10:7441/YardHighTok789\?enableSrtp' "$LAST_STDOUT"
+assert_match 'URL="rtsp://192\.168\.1\.10:7447/FrontHighTok123"' "$LAST_STDOUT"
+assert_no_match 'unifi-s3cr3t-key-99' "$(cat "$ARGV_LOG")"
+assert_match 'header = "X-API-KEY: unifi-s3cr3t-key-99"' "$(cat "$STDIN_LOG")"
+
+test_case "UniFi Protect: --api-key-file reads key (ignoring comments/blanks) and supports --rtsp-port"
+PROTECT_KEY_FILE="$TMPDIR/protect.key"
+printf '# UniFi Protect API key\n\n  unifi-s3cr3t-key-99  \n' > "$PROTECT_KEY_FILE"
+chmod 0600 "$PROTECT_KEY_FILE"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
+run_kiosk --discover-streams https://test-unifi.local --api-key-file "$PROTECT_KEY_FILE" --rtsp-port 17447 --insecure
+assert_eq "0" "$LAST_RC"
+assert_match 'rtsp://192\.168\.1\.10:17447/FrontHighTok123' "$LAST_STDOUT"
+assert_no_match 'unifi-s3cr3t-key-99' "$(cat "$ARGV_LOG")"
+assert_match 'header = "X-API-KEY: unifi-s3cr3t-key-99"' "$(cat "$STDIN_LOG")"
+
+test_case "UniFi Protect: UNIFI_PROTECT_API_KEY env var works via auto-probe and stdin -K -"
+: > "$ARGV_LOG"
+: > "$STDIN_LOG"
+UNIFI_PROTECT_API_KEY="unifi-s3cr3t-key-99" run_kiosk --discover-streams https://test-unifi.local --insecure
+assert_eq "0" "$LAST_RC"
+assert_match 'UniFi Protect detected at test-unifi\.local' "$LAST_STDOUT"
+assert_match 'rtsp://192\.168\.1\.10:7447/FrontHighTok123' "$LAST_STDOUT"
+assert_no_match 'unifi-s3cr3t-key-99' "$(cat "$ARGV_LOG")"
+assert_match 'header = "X-API-KEY: unifi-s3cr3t-key-99"' "$(cat "$STDIN_LOG")"
+
+test_case "UniFi Protect: HTTP 401 without API key prints --api-key / --api-key-file hint"
+run_kiosk --discover-streams https://test-unifi.local --insecure
+assert_eq "1" "$LAST_RC"
+assert_match 'UniFi Protect API returned HTTP 401' "$LAST_STDERR"
+assert_match -- '--api-key-file' "$LAST_STDERR"
+assert_match 'UNIFI_PROTECT_API_KEY' "$LAST_STDERR"
+
+test_case "UniFi Protect: cameras with no enabled RTSPS aliases print Live View guidance"
+run_kiosk --discover-streams https://test-unifi-empty.local --api-key unifi-s3cr3t-key-99 --insecure
+assert_eq "0" "$LAST_RC"
+assert_match 'no RTSPS stream aliases are currently enabled' "$LAST_STDOUT"
+
+test_case "UniFi Protect: missing or empty --api-key-file exits 2"
+run_kiosk --discover-streams https://test-unifi.local --api-key-file "$TMPDIR/no-such-key"
+assert_eq "2" "$LAST_RC"
+assert_match 'is not readable' "$LAST_STDERR"
+printf '# comment only\n\n' > "$TMPDIR/empty.key"
+run_kiosk --discover-streams https://test-unifi.local --api-key-file "$TMPDIR/empty.key"
+assert_eq "2" "$LAST_RC"
+assert_match 'is empty' "$LAST_STDERR"

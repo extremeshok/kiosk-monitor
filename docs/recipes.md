@@ -8,7 +8,12 @@ sudo systemctl restart kiosk-monitor
 sudo systemctl reload kiosk-monitor
 ```
 
-> Looking for a deep dive? See [**docs/frigate-kiosk-guide.md**](frigate-kiosk-guide.md) (Frigate 0.14–0.18+) and [**docs/home-assistant-guide.md**](home-assistant-guide.md) (Home Assistant + live telemetry sensor).
+> Looking for a deep dive? See:
+> - [**Frigate NVR Kiosk Guide**](frigate-kiosk-guide.md) (Frigate 0.14–0.18+)
+> - [**Home Assistant Wall Dashboard Guide**](home-assistant-guide.md) (Lovelace + live telemetry sensor)
+> - [**UniFi Protect Viewport Guide**](unifi-protect-guide.md) (VLC RTSP + Chromium Live View + Integration API discovery)
+> - [**Multi-NVR & Streaming Guide**](nvr-guide.md) (go2rtc grids, MediaMTX, Blue Iris UI3, Viseron, Scrypted, Agent DVR, ZoneMinder, Moonfire)
+> - [**Digital Signage, Playlists & Remote Fleet Config Guide**](remote-config-signage.md) (CDP rotation + safe HTTPS fleet sync)
 
 ---
 
@@ -88,7 +93,8 @@ HEALTH_RTSP=auto
 ```
 
 Tips:
-- For **UniFi Protect**, enable the RTSPS/RTSP stream in Protect → Camera → Settings → Advanced and paste the `rtsps://` or `rtsp://` URL (change `rtsps://...:7441/...` with `?enableSrtp` removed to `rtsp://...:7447/...` if your VLC build prefers plain RTSP).
+- For **UniFi Protect**, discover VLC-ready streams automatically with `kiosk-monitor --discover-streams https://<console> --api-key-file /etc/kiosk-monitor/protect.key --insecure`, or convert pasted `rtsps://...:7441/<token>?enableSrtp` URLs to `rtsp://...:7447/<token>`. See [**docs/unifi-protect-guide.md**](unifi-protect-guide.md).
+- For **go2rtc**, **MediaMTX**, **Blue Iris UI3**, **Viseron**, **Scrypted**, and other NVRs, see [**docs/nvr-guide.md**](nvr-guide.md).
 - For **high-jitter Wi-Fi cameras**, raise `VLC_NETWORK_CACHING=2500`.
 
 ---
@@ -133,4 +139,42 @@ RESTART_SCHEDULE="04:00"
 INSTANCE_MAX_MEM_MB=1536
 ```
 
-> **Note on static signage:** If your signage page does not animate or update on-screen pixels within `HEALTH_INTERVAL * STALL_RETRIES` (default 90 s), raise `STALL_RETRIES` (e.g. `STALL_RETRIES=120`) so intentionally static posters aren't restarted as frozen.
+> **Note on static signage:** If your signage page does not animate or update on-screen pixels within `HEALTH_INTERVAL * STALL_RETRIES` (default 90 s), set `STALL_RETRIES=0` to disable pixel-freeze restarts cleanly (or raise `STALL_RETRIES` to a higher value).
+
+---
+
+## 6. Rotating Multi-Dashboard or Signage Playlist (Zero-Flicker CDP)
+
+Cycle multiple dashboards or signage slides in-place inside a single Chromium instance without browser restarts or `<iframe>` CSP breakage, skipping temporarily unreachable slides automatically:
+
+```bash
+MODE="chrome"
+URL="http://frigate.local:5000/#birdseye"
+URL_LIST="http://frigate.local:5000/#birdseye|http://homeassistant.local:8123/lovelace/wall?kiosk|https://grafana.local/d/noc?kiosk"
+URL_ROTATE_INTERVAL=45
+OUTPUT="HDMI-A-1"
+
+STALL_RETRIES=0
+HEALTH_ACCEPT_AUTH_REQUIRED=true
+INSTANCE_MAX_MEM_MB=1536
+RESTART_SCHEDULE="04:00"
+```
+
+---
+
+## 7. Fleet-Managed Signage with Safe Remote Config Sync
+
+Pull display, playlist, and schedule updates from a central HTTPS server or Git repo (with per-Pi `{hostname}` expansion, ETag `304` no-op, offline cache fallback, and a strict 39-key allowlist that blocks remote command execution):
+
+```bash
+MODE="chrome"
+URL="https://signage.example.com/fallback"
+OUTPUT="HDMI-A-1"
+
+REMOTE_CONFIG_URL="https://config.example.com/kiosks/{hostname}.conf"
+REMOTE_CONFIG_INTERVAL=300
+REMOTE_CONFIG_AUTH_FILE="/etc/kiosk-monitor/remote.auth"   # chmod 0600
+REMOTE_CONFIG_ALLOW_INSECURE_HTTP=false
+```
+
+Full setup, JSON/KEY=VALUE payload examples, and allowlist/denylist reference: [**docs/remote-config-signage.md**](remote-config-signage.md).

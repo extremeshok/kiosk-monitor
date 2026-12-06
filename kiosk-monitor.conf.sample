@@ -6,6 +6,8 @@
 # ---- Instance 1 (primary display) ----------------------------------------
 MODE="chrome"                  # chrome or vlc
 URL="http://frigate.local:5000/#birdseye"
+URL_LIST=""                    # optional pipe-delimited playlist URLs for Chrome CDP rotation (e.g. "https://a|https://b")
+URL_ROTATE_INTERVAL=0          # seconds between playlist slides (0 = disabled)
 OUTPUT=""                      # e.g. HDMI-A-1; leave blank to auto-pick primary
 FORCE_RESOLUTION=""            # e.g. "1920x1080" or "1920x1080@60"; blank = keep current
 FORCE_ROTATION=""              # normal | 90 | 180 | 270 | flipped | flipped-90 | flipped-180 | flipped-270
@@ -20,6 +22,8 @@ FORCE_ROTATION=""              # normal | 90 | 180 | 270 | flipped | flipped-90 
 # after launch and reaffirmed on every health-check tick via wmctrl.
 MODE2=""                          # "chrome", "vlc", or blank to disable
 URL2=""                           # URL / stream for second display
+URL_LIST_2=""                     # optional pipe-delimited playlist URLs for instance 2
+URL_ROTATE_INTERVAL_2=0           # seconds between playlist slides for instance 2 (0 = disabled)
 OUTPUT2=""                        # e.g. HDMI-A-2; leave blank to auto-pick secondary
 FORCE_RESOLUTION_2=""             # same format as FORCE_RESOLUTION
 FORCE_ROTATION_2=""               # same values as FORCE_ROTATION
@@ -131,14 +135,15 @@ VLC_LAUNCH_DELAY=3
 HEALTH_INTERVAL=30              # seconds between watchdog iterations
 HEALTH_CONNECT_TIMEOUT=3
 HEALTH_TOTAL_TIMEOUT=8
+HEALTH_ACCEPT_AUTH_REQUIRED=true # treat HTTP 401/403 as reachable (authenticated NVR/dashboard WebUIs)
 HEALTH_RETRIES=6                # failed health probes before restarting
 HEALTH_RTSP=auto                # probe vlc rtsp:// sources with ffprobe each tick
                                 #   (auto = when ffprobe is installed). Catches a
                                 #   dead stream that VLC's --loop retries forever
                                 #   with no window — screen shows bare desktop
                                 #   while process liveness reads healthy
-STALL_RETRIES=3                 # identical-frame hashes before restarting chrome
-VLC_STALL_RETRIES=20            # identical-frame hashes before restarting vlc
+STALL_RETRIES=3                 # identical-frame hashes before restarting chrome (0 = disable for static signage)
+VLC_STALL_RETRIES=20            # identical-frame hashes before restarting vlc (0 = disable)
                                 #   (a live camera/birdseye can be static for
                                 #    minutes; lower => faster freeze recovery)
 OUTPUT_MISS_GRACE=3             # consecutive missed display polls before pausing
@@ -178,6 +183,17 @@ RESTART_SCHEDULE=""             # 24h local HH:MM for clean daily recycle (e.g. 
 DISPLAY_OFF_AT=""               # 24h local HH:MM to blank output(s) via wlopm/DPMS (e.g. "22:00")
 DISPLAY_ON_AT=""                # 24h local HH:MM to wake output(s) (e.g. "07:00"; both required)
 SERVICE_MEMORY_MAX=""           # optional systemd MemoryMax= (e.g. "2G"; adds OOMPolicy=continue on install)
+
+# ---- Pull-based remote config sync (local-only control plane) ------------
+# Safely overlays allowlisted display/playlist/timing keys from an HTTPS
+# endpoint (supports {hostname} token expanded from short hostname). Remote
+# payloads are never shell-sourced and never overwrite this file; validated
+# snapshots are cached in $PROFILE_PERSIST_ROOT/remote-config.cache (0600).
+REMOTE_CONFIG_URL=""                  # e.g. "https://config.example.com/kiosks/{hostname}.conf" (blank = disabled)
+REMOTE_CONFIG_INTERVAL=300            # seconds between conditional polls (0 = boot/SIGHUP only; minimum 60)
+REMOTE_CONFIG_AUTH_FILE=""            # optional 0600 file with HTTP header lines (e.g. Authorization: Bearer ...)
+REMOTE_CONFIG_SHA256=""               # optional pinned 64-hex SHA256 digest of the remote payload
+REMOTE_CONFIG_ALLOW_INSECURE_HTTP=false # true = allow plain http:// remote config URL (default: HTTPS-only)
 
 # ---- Logging & Paths -----------------------------------------------------
 DEBUG=false

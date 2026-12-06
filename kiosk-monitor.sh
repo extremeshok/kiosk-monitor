@@ -26,14 +26,14 @@
 #        kiosk-monitor --logs          [options]
 #        kiosk-monitor --status        [--json]
 #        kiosk-monitor --doctor
-#        kiosk-monitor --discover-streams URL [--rtsp-port N] [--user U] [--password P] [--insecure]
+#        kiosk-monitor --discover-streams URL [--rtsp-port N] [--user U] [--password P] [--api-key K] [--api-key-file F] [--insecure]
 #        kiosk-monitor --help | --version
 #   Global option: --config PATH (valid with any subcommand)
 # ======================================================================
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.15.0"
+SCRIPT_VERSION="6.16.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -118,6 +118,10 @@ MODE="${MODE:-chrome}"
 MODE2="${MODE2:-}"
 URL="${URL:-$DEFAULT_URL}"
 URL2="${URL2:-}"
+URL_LIST="${URL_LIST:-}"
+URL_ROTATE_INTERVAL="${URL_ROTATE_INTERVAL:-0}"
+URL_LIST_2="${URL_LIST_2:-}"
+URL_ROTATE_INTERVAL_2="${URL_ROTATE_INTERVAL_2:-0}"
 OUTPUT="${OUTPUT:-}"
 OUTPUT2="${OUTPUT2:-}"
 
@@ -230,6 +234,7 @@ SCREEN_SAMPLE_MODE="${SCREEN_SAMPLE_MODE:-sample}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-30}"
 HEALTH_CONNECT_TIMEOUT="${HEALTH_CONNECT_TIMEOUT:-3}"
 HEALTH_TOTAL_TIMEOUT="${HEALTH_TOTAL_TIMEOUT:-8}"
+HEALTH_ACCEPT_AUTH_REQUIRED="${HEALTH_ACCEPT_AUTH_REQUIRED:-true}"
 STALL_RETRIES="${STALL_RETRIES:-3}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-6}"
 RESTART_WINDOW="${RESTART_WINDOW:-600}"
@@ -326,13 +331,20 @@ DISPLAY_OFF_AT="${DISPLAY_OFF_AT:-}"
 DISPLAY_ON_AT="${DISPLAY_ON_AT:-}"
 SERVICE_MEMORY_MAX="${SERVICE_MEMORY_MAX:-}"
 
+# Pull-based remote config sync (local-only control plane; disabled by default)
+REMOTE_CONFIG_URL="${REMOTE_CONFIG_URL:-}"
+REMOTE_CONFIG_INTERVAL="${REMOTE_CONFIG_INTERVAL:-300}"
+REMOTE_CONFIG_AUTH_FILE="${REMOTE_CONFIG_AUTH_FILE:-}"
+REMOTE_CONFIG_SHA256="${REMOTE_CONFIG_SHA256:-}"
+REMOTE_CONFIG_ALLOW_INSECURE_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
+
 # Tracks explicit "None"/"Default" opt-outs across repeated smart-default passes
 # so prepare_runtime_state stays idempotent without clobbering user opt-outs.
 _FRIGATE_DARK_EXPLICIT_NONE="no"
 _FRIGATE_THEME_EXPLICIT_NONE="no"
 
 reset_config_defaults() {
-  unset BROWSER BIRDSEYE_AUTO_FILL BIRDSEYE_MATCH_PATTERN BIRDSEYE_EXTENSION_DIR
+  unset BROWSER BIRDSEYE_AUTO_FILL BIRDSEYE_MATCH_PATTERN BIRDSEYE_EXTENSION_DIR URL_LIST2 URL_ROTATE_INTERVAL2
   BASE_URL="$DEFAULT_BASE_URL"
   INSTALL_DIR="/usr/local/bin"
   SERVICE_PATH="/etc/systemd/system/kiosk-monitor.service"
@@ -343,6 +355,10 @@ reset_config_defaults() {
   MODE2=""
   URL="$DEFAULT_URL"
   URL2=""
+  URL_LIST=""
+  URL_ROTATE_INTERVAL=0
+  URL_LIST_2=""
+  URL_ROTATE_INTERVAL_2=0
   OUTPUT=""
   OUTPUT2=""
   FORCE_RESOLUTION=""
@@ -409,6 +425,7 @@ reset_config_defaults() {
   HEALTH_INTERVAL=30
   HEALTH_CONNECT_TIMEOUT=3
   HEALTH_TOTAL_TIMEOUT=8
+  HEALTH_ACCEPT_AUTH_REQUIRED="true"
   STALL_RETRIES=3
   VLC_STALL_RETRIES=20
   HEALTH_RETRIES=6
@@ -433,6 +450,13 @@ reset_config_defaults() {
   DISPLAY_OFF_AT=""
   DISPLAY_ON_AT=""
   SERVICE_MEMORY_MAX=""
+  REMOTE_CONFIG_URL=""
+  REMOTE_CONFIG_INTERVAL=300
+  REMOTE_CONFIG_AUTH_FILE=""
+  REMOTE_CONFIG_SHA256=""
+  REMOTE_CONFIG_ALLOW_INSECURE_HTTP="false"
+  LOCAL_BASE_MODE=""
+  LOCAL_BASE_MODE2=""
 }
 
 apply_legacy_config_aliases() {
@@ -442,10 +466,186 @@ apply_legacy_config_aliases() {
   [ -z "${FRIGATE_BIRDSEYE_AUTO_FILL:-}" ]     && [ -n "${BIRDSEYE_AUTO_FILL:-}" ]     && FRIGATE_BIRDSEYE_AUTO_FILL="$BIRDSEYE_AUTO_FILL"
   [ -z "${FRIGATE_BIRDSEYE_MATCH_PATTERN:-}" ] && [ -n "${BIRDSEYE_MATCH_PATTERN:-}" ] && FRIGATE_BIRDSEYE_MATCH_PATTERN="$BIRDSEYE_MATCH_PATTERN"
   [ -z "${FRIGATE_BIRDSEYE_EXTENSION_DIR:-}" ] && [ -n "${BIRDSEYE_EXTENSION_DIR:-}" ] && FRIGATE_BIRDSEYE_EXTENSION_DIR="$BIRDSEYE_EXTENSION_DIR"
+  [ -z "${URL_LIST_2:-}" ]                     && [ -n "${URL_LIST2:-}" ]              && URL_LIST_2="$URL_LIST2"
+  if [ "${URL_ROTATE_INTERVAL_2:-0}" = "0" ] && [ -n "${URL_ROTATE_INTERVAL2:-}" ]; then
+    URL_ROTATE_INTERVAL_2="$URL_ROTATE_INTERVAL2"
+  fi
+  return 0
+}
+
+# --- URL hygiene & credential redaction -------------------------------
+_url_is_safe_arg() {
+  local u=${1:-}
+  [ -n "$u" ] || return 1
+  case "$u" in -*) return 1 ;; esac
+  [[ "$u" =~ [[:cntrl:][:space:]] ]] && return 1
+  return 0
+}
+
+_redact_url_credentials() {
+  local url=${1:-}
+  [ -n "$url" ] || return 0
+  local out="$url"
+  if [[ "$out" == *"://"* ]]; then
+    local scheme="${out%%://*}"
+    local after="${out#*://}"
+    local auth="${after%%[/?#]*}"
+    local rest="${after#"$auth"}"
+    if [[ "$auth" == *@* ]]; then
+      auth="***@${auth##*@}"
+    fi
+    out="${scheme}://${auth}${rest}"
+  fi
+  if [[ "$out" == *"?"* && "$out" == *"="* ]]; then
+    local base="${out%%\?*}"
+    local q_and_frag="${out#*\?}"
+    local q="$q_and_frag" frag=""
+    if [[ "$q_and_frag" == *"#"* ]]; then
+      q="${q_and_frag%%#*}"
+      frag="#${q_and_frag#*#}"
+    fi
+    local new_q="" part key key_lc
+    local -a qparts=()
+    IFS='&' read -r -a qparts <<< "$q"
+    for part in "${qparts[@]}"; do
+      if [[ "$part" == *"="* ]]; then
+        key="${part%%=*}"
+        key_lc="${key,,}"
+        case "$key_lc" in
+          api_key|apikey|token|access_token|auth_token|password|passwd|pass|secret)
+            part="${key}=***"
+            ;;
+        esac
+      fi
+      new_q+="${new_q:+&}${part}"
+    done
+    out="${base}?${new_q}${frag}"
+  fi
+  printf '%s\n' "$out"
+}
+
+_redact_url_list() {
+  local raw=${1:-}
+  [ -n "$raw" ] || return 0
+  local -a entries=()
+  local item out="" r
+  IFS='|' read -r -a entries <<< "$raw"
+  for item in "${entries[@]}"; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [ -n "$item" ] || continue
+    r=$(_redact_url_credentials "$item")
+    out+="${out:+|}${r}"
+  done
+  printf '%s\n' "$out"
+}
+
+_split_url_list() {
+  local raw=${1:-} fallback=${2:-}
+  local count=0 item
+  if [ -n "$raw" ]; then
+    local -a entries=()
+    IFS='|' read -r -a entries <<< "$raw"
+    for item in "${entries[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      [ -n "$item" ] || continue
+      printf '%s\n' "$item"
+      count=$((count + 1))
+    done
+  fi
+  if [ "$count" -eq 0 ] && [ -n "$fallback" ]; then
+    printf '%s\n' "$fallback"
+  fi
+}
+
+_instance_playlist_urls() {
+  local id=$1
+  local raw="" fallback=""
+  if declare -p INSTANCE_URL_LIST >/dev/null 2>&1; then
+    raw="${INSTANCE_URL_LIST[$id]:-}"
+  fi
+  if declare -p INSTANCE_URL >/dev/null 2>&1; then
+    fallback="${INSTANCE_URL[$id]:-}"
+  fi
+  _split_url_list "$raw" "$fallback"
+}
+
+_instance_playlist_active() {
+  local id=$1
+  [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || return 1
+  local len=0 iv=0
+  if declare -p INSTANCE_PLAYLIST_LEN >/dev/null 2>&1; then
+    len="${INSTANCE_PLAYLIST_LEN[$id]:-0}"
+  fi
+  if declare -p INSTANCE_ROTATE_INTERVAL >/dev/null 2>&1; then
+    iv="${INSTANCE_ROTATE_INTERVAL[$id]:-0}"
+  fi
+  [[ "$len" =~ ^[0-9]+$ ]] && [ "$len" -gt 1 ] || return 1
+  [[ "$iv" =~ ^[0-9]+$ ]] && [ "$iv" -gt 0 ] || return 1
   return 0
 }
 
 # --- Frigate URL detection + smart defaults ---------------------------
+declare -A _FRIGATE_ORIGIN_CACHE=()
+
+_frigate_verify_origin() {
+  local origin=$1
+  [ -n "$origin" ] || return 1
+  if [ -n "${_FRIGATE_ORIGIN_CACHE[$origin]:-}" ]; then
+    [ "${_FRIGATE_ORIGIN_CACHE[$origin]}" = "yes" ]
+    return $?
+  fi
+  declare -F _frigate_api_get >/dev/null 2>&1 || return 1
+  local insecure="${IGNORE_TLS_ERRORS:-false}"
+  local got_http_reply="no"
+  # Probe strictly without Frigate credentials so we never POST
+  # FRIGATE_USER/FRIGATE_PASSWORD to an unverified non-Frigate host.
+  if _frigate_api_get "$origin" "/api/auth/first_time_login" 2 "" "" "$insecure"; then
+    got_http_reply="yes"
+    if [[ "$_FRIGATE_API_BODY" == *admin_first_time_login* ]]; then
+      _FRIGATE_ORIGIN_CACHE[$origin]="yes"
+      return 0
+    fi
+  elif [ -n "${_FRIGATE_API_HTTP_CODE:-}" ] || [ "${_FRIGATE_API_CURL_RC:-1}" -eq 22 ]; then
+    got_http_reply="yes"
+  fi
+  if _frigate_api_get "$origin" "/api/version" 2 "" "" "$insecure"; then
+    got_http_reply="yes"
+    local ver_trim
+    ver_trim=$(printf '%s' "$_FRIGATE_API_BODY" | tr -d '\r\n' | sed -e 's/^"//' -e 's/"$//')
+    if [[ "$ver_trim" =~ ^[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)*$ ]] && [ "${#ver_trim}" -le 48 ]; then
+      _FRIGATE_ORIGIN_CACHE[$origin]="yes"
+      return 0
+    fi
+  elif [ -n "${_FRIGATE_API_HTTP_CODE:-}" ] || [ "${_FRIGATE_API_CURL_RC:-1}" -eq 22 ]; then
+    got_http_reply="yes"
+  fi
+  if _frigate_api_get "$origin" "/api/config" 2 "" "" "$insecure"; then
+    got_http_reply="yes"
+    if printf '%s' "$_FRIGATE_API_BODY" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    ok = isinstance(d, dict) and ("birdseye" in d or ("cameras" in d and ("go2rtc" in d or "detectors" in d or "mqtt" in d)))
+    sys.exit(0 if ok else 1)
+except Exception:
+    sys.exit(1)
+' 2>/dev/null; then
+      _FRIGATE_ORIGIN_CACHE[$origin]="yes"
+      return 0
+    fi
+  elif [ -n "${_FRIGATE_API_HTTP_CODE:-}" ] || [ "${_FRIGATE_API_CURL_RC:-1}" -eq 22 ]; then
+    got_http_reply="yes"
+  fi
+  # Only negative-cache when the origin actually replied over HTTP; transient
+  # boot-time DNS/connect/timeout errors stay uncached so recovery succeeds.
+  if [ "$got_http_reply" = "yes" ]; then
+    _FRIGATE_ORIGIN_CACHE[$origin]="no"
+  fi
+  return 1
+}
+
 is_frigate_birdseye_url() {
   local url=$1 lc
   [ -n "$url" ] || return 1
@@ -461,21 +661,29 @@ is_frigate_birdseye_url() {
 }
 
 is_frigate_url() {
-  local url=$1 lc host
+  local url=$1 lc host origin weak="no"
   [ -n "$url" ] || return 1
   is_frigate_birdseye_url "$url" && return 0
   case "$url" in http://*|https://*) ;; *) return 1 ;; esac
   lc=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
-  case "$lc" in
-    *\?group=*|*\&group=*) return 0 ;;
-  esac
   host="${lc#*://}"
   host="${host%%[/?#]*}"
   host="${host##*@}"
-  case "$host" in
-    *frigate*|*:5000|*:8971) return 0 ;;
+  case "$lc" in
+    *\?group=*|*\&group=*) weak="yes" ;;
   esac
-  return 1
+  case "$host" in
+    *frigate*|*:5000|*:8971) weak="yes" ;;
+  esac
+  [ "$weak" = "yes" ] || return 1
+  # Verify weak heuristic candidates against Frigate's API (cached per origin)
+  # so Blue Iris UI3 (?group=...), Grafana, or other :5000/:8971 apps never get
+  # Frigate CSS/JS injected or FRIGATE_USER/FRIGATE_PASSWORD POSTed to them.
+  declare -F _frigate_extract_origin >/dev/null 2>&1 || return 1
+  declare -F _frigate_verify_origin >/dev/null 2>&1 || return 1
+  origin=$(_frigate_extract_origin "$url" || true)
+  [ -n "$origin" ] || return 1
+  _frigate_verify_origin "$origin"
 }
 
 _load_frigate_credentials() {
@@ -511,12 +719,24 @@ _valid_hhmm() {
 }
 
 apply_frigate_smart_defaults() {
-  local is_frigate="no"
+  local is_frigate="no" u
   if [ "${MODE:-}" = "chrome" ] || [ "${MODE:-}" = "chromium" ]; then
-    is_frigate_birdseye_url "${URL:-}" && is_frigate="yes"
+    if declare -F _split_url_list >/dev/null 2>&1; then
+      while IFS= read -r u; do
+        is_frigate_birdseye_url "$u" && { is_frigate="yes"; break; }
+      done < <(_split_url_list "${URL_LIST:-}" "${URL:-}")
+    else
+      is_frigate_birdseye_url "${URL:-}" && is_frigate="yes"
+    fi
   fi
   if [ "$is_frigate" = "no" ] && { [ "${MODE2:-}" = "chrome" ] || [ "${MODE2:-}" = "chromium" ]; }; then
-    is_frigate_birdseye_url "${URL2:-}" && is_frigate="yes"
+    if declare -F _split_url_list >/dev/null 2>&1; then
+      while IFS= read -r u; do
+        is_frigate_birdseye_url "$u" && { is_frigate="yes"; break; }
+      done < <(_split_url_list "${URL_LIST_2:-}" "${URL2:-}")
+    else
+      is_frigate_birdseye_url "${URL2:-}" && is_frigate="yes"
+    fi
   fi
   [ "$is_frigate" = "yes" ] || return 0
   # Fill in opinionated defaults only when the user left the value empty
@@ -554,11 +774,14 @@ _normalize_tristate_var() {
 normalize_config_values() {
   local _var val _theme_lc
   for _var in MODE MODE2 VLC_LOOP VLC_NO_AUDIO PROFILE_TMPFS PROFILE_SYNC_BACK PROFILE_TMPFS_PURGE \
-              FRIGATE_BIRDSEYE_AUTO_FILL FRIGATE_HIDE_CHROME IGNORE_TLS_ERRORS DEVTOOLS_AUTO_OPEN WAIT_FOR_URL; do
+              FRIGATE_BIRDSEYE_AUTO_FILL FRIGATE_HIDE_CHROME IGNORE_TLS_ERRORS DEVTOOLS_AUTO_OPEN WAIT_FOR_URL \
+              HEALTH_ACCEPT_AUTH_REQUIRED REMOTE_CONFIG_ALLOW_INSECURE_HTTP; do
     val="${!_var:-}"
     val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
     printf -v "$_var" '%s' "$val"
   done
+  case "${HEALTH_ACCEPT_AUTH_REQUIRED:-true}" in true|false) ;; *) HEALTH_ACCEPT_AUTH_REQUIRED="true" ;; esac
+  case "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" in true|false) ;; *) REMOTE_CONFIG_ALLOW_INSECURE_HTTP="false" ;; esac
 
   for _var in CHROME_VIA_JSMPEG HEALTH_RTSP VLC_RTSP_HARDENING WAYLAND_CURSOR_ROUTING WAYLAND_PLACEMENT_VERIFY; do
     _normalize_tristate_var "$_var"
@@ -621,8 +844,8 @@ normalize_config_values() {
   _sanitize_uint_var HEALTH_TOTAL_TIMEOUT            1 8
   _sanitize_uint_var HEALTH_INTERVAL                 1 30
   _sanitize_uint_var HEALTH_RETRIES                  1 6
-  _sanitize_uint_var STALL_RETRIES                   1 3
-  _sanitize_uint_var VLC_STALL_RETRIES               1 20
+  _sanitize_uint_var STALL_RETRIES                   0 3
+  _sanitize_uint_var VLC_STALL_RETRIES               0 20
   _sanitize_uint_var OUTPUT_MISS_GRACE               1 3
   _sanitize_uint_var RESTART_WINDOW                  1 600
   _sanitize_uint_var MAX_RESTARTS                    1 10
@@ -643,6 +866,19 @@ normalize_config_values() {
   _sanitize_uint_var VLC_LAUNCH_DELAY                0 3
   _sanitize_uint_var PROFILE_SYNC_INTERVAL           0 0
   _sanitize_uint_var INSTANCE_MAX_MEM_MB             0 0
+  _sanitize_uint_var URL_ROTATE_INTERVAL             0 0
+  _sanitize_uint_var URL_ROTATE_INTERVAL_2           0 0
+  _sanitize_uint_var REMOTE_CONFIG_INTERVAL          0 300
+  if [ "$REMOTE_CONFIG_INTERVAL" -gt 0 ] && [ "$REMOTE_CONFIG_INTERVAL" -lt 60 ]; then
+    echo "Warning: REMOTE_CONFIG_INTERVAL='${REMOTE_CONFIG_INTERVAL}' is below minimum 60s; clamping to 60" >&2
+    REMOTE_CONFIG_INTERVAL=60
+  fi
+  if [ -n "${REMOTE_CONFIG_SHA256:-}" ]; then
+    REMOTE_CONFIG_SHA256=$(printf '%s' "$REMOTE_CONFIG_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    if ! [[ "$REMOTE_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Warning: invalid REMOTE_CONFIG_SHA256 (expected 64 hex chars)" >&2
+    fi
+  fi
 }
 
 # main_init: applies legacy aliases, credentials file, Frigate smart defaults, and normalization.
@@ -717,7 +953,21 @@ declare -A INSTANCE_JSMPEG_REASON=()
 declare -A INSTANCE_RSS_MB=()
 declare -A INSTANCE_LAST_RECYCLE_DAY=()
 declare -A INSTANCE_DISPLAY_OFF=()
+declare -A INSTANCE_URL_LIST=()
+declare -A INSTANCE_ROTATE_INTERVAL=()
+declare -A INSTANCE_ACTIVE_URL=()
+declare -A INSTANCE_PLAYLIST_IDX=()
+declare -A INSTANCE_PLAYLIST_LEN=()
+declare -A INSTANCE_NEXT_ROTATE=()
+declare -A INSTANCE_FRIGATE_MATCHES=()
 INSTANCES=()
+REMOTE_CONFIG_STATUS="disabled"
+REMOTE_CONFIG_SOURCE="local"
+REMOTE_CONFIG_LAST_SYNC=0
+REMOTE_CONFIG_APPLIED_HASH=""
+REMOTE_CONFIG_LAST_URL=""
+LOCAL_BASE_MODE="${MODE:-chrome}"
+LOCAL_BASE_MODE2="${MODE2:-}"
 
 # ======================================================================
 # Basic helpers
@@ -928,13 +1178,18 @@ _FRIGATE_API_AUTH_USED="no"
 # offline test mocks work identically.
 _frigate_api_get() {
   local origin=$1 path=$2 timeout=${3:-5}
-  local user="${4:-${FRIGATE_USER:-}}" pass="${5:-${FRIGATE_PASSWORD:-}}"
-  local insecure="${6:-${IGNORE_TLS_ERRORS:-false}}"
+  local user pass insecure
+  if [ "$#" -ge 4 ]; then user=$4; else user="${FRIGATE_USER:-}"; fi
+  if [ "$#" -ge 5 ]; then pass=$5; else pass="${FRIGATE_PASSWORD:-}"; fi
+  if [ "$#" -ge 6 ]; then insecure=$6; else insecure="${IGNORE_TLS_ERRORS:-false}"; fi
   _FRIGATE_API_BODY=""
   _FRIGATE_API_HTTP_CODE=""
   _FRIGATE_API_CURL_RC=0
   _FRIGATE_API_AUTH_USED="no"
   local full_url="${origin%/}${path}"
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$full_url"; then
+    return 1
+  fi
   local -a cflags=( -fsSL --connect-timeout 3 --max-time "$timeout" )
   local -a pflags=( -sS -L --connect-timeout 3 --max-time "$timeout" )
   if [ "$insecure" = "true" ]; then
@@ -942,7 +1197,7 @@ _frigate_api_get() {
     pflags+=( -k )
   fi
   local body="" rc=0
-  body=$(curl "${cflags[@]}" "$full_url" 2>/dev/null) || rc=$?
+  body=$(curl "${cflags[@]}" -- "$full_url" 2>/dev/null) || rc=$?
   if [ "$rc" -eq 0 ] && [ -n "$body" ]; then
     _FRIGATE_API_BODY="$body"
     _FRIGATE_API_HTTP_CODE="200"
@@ -952,7 +1207,7 @@ _frigate_api_get() {
   _FRIGATE_API_CURL_RC="$rc"
   if [ "$rc" -eq 22 ]; then
     local code=""
-    code=$(curl "${pflags[@]}" -o /dev/null -w "%{http_code}" "$full_url" 2>/dev/null || true)
+    code=$(curl "${pflags[@]}" -o /dev/null -w "%{http_code}" -- "$full_url" 2>/dev/null || true)
     [[ "$code" =~ ^[0-9]{3}$ ]] && _FRIGATE_API_HTTP_CODE="$code"
     if [ "$_FRIGATE_API_HTTP_CODE" = "401" ] && [ -n "$user" ] && [ -n "$pass" ]; then
       local jar payload login_rc=0
@@ -969,10 +1224,10 @@ PY
           -H "X-CSRF-TOKEN: 1" \
           -c "$jar" \
           --data-binary @- \
-          "${origin%/}/api/login" >/dev/null 2>&1 || login_rc=$?
+          -- "${origin%/}/api/login" >/dev/null 2>&1 || login_rc=$?
         if [ "$login_rc" -eq 0 ]; then
           rc=0
-          body=$(curl "${cflags[@]}" -b "$jar" "$full_url" 2>/dev/null) || rc=$?
+          body=$(curl "${cflags[@]}" -b "$jar" -- "$full_url" 2>/dev/null) || rc=$?
           if [ "$rc" -eq 0 ] && [ -n "$body" ]; then
             rm -f "$jar"
             _FRIGATE_API_BODY="$body"
@@ -1561,6 +1816,9 @@ patch_chromium_prefs() {
   local profile_root=${INSTANCE_PROFILE_DIR[$id]}
   local profile_dir="$profile_root/Default"
   local url="${INSTANCE_URL[$id]}"
+  if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+    url="${INSTANCE_ACTIVE_URL[$id]}"
+  fi
   mkdir -p "$profile_dir"
   local pref="$profile_dir/Preferences"
   local local_state="$profile_root/Local State"
@@ -1689,7 +1947,50 @@ ensure_frigate_extension() {
   done
   [ -n "$dir" ] || return 1
   local match_pattern="$FRIGATE_BIRDSEYE_MATCH_PATTERN"
-  [ -z "$match_pattern" ] && match_pattern=$(derive_match_pattern "$url")
+  local -a match_patterns=()
+  if [ -n "$match_pattern" ]; then
+    match_patterns=( "$match_pattern" )
+  elif declare -p INSTANCE_FRIGATE_MATCHES >/dev/null 2>&1 && [ -n "${INSTANCE_FRIGATE_MATCHES[$id]:-}" ]; then
+    local _mp
+    while IFS= read -r _mp; do
+      [ -n "$_mp" ] && match_patterns+=( "$_mp" )
+    done <<< "${INSTANCE_FRIGATE_MATCHES[$id]}"
+  elif declare -p INSTANCE_URL_LIST >/dev/null 2>&1 && [ -n "${INSTANCE_URL_LIST[$id]:-}" ] \
+       && declare -F _instance_playlist_urls >/dev/null 2>&1 && declare -F is_frigate_url >/dev/null 2>&1; then
+    local _pu _pm
+    local -A _seen_mp=()
+    while IFS= read -r _pu; do
+      [ -n "$_pu" ] || continue
+      if is_frigate_url "$_pu"; then
+        _pm=$(derive_match_pattern "$_pu")
+        if [ -z "${_seen_mp[$_pm]:-}" ]; then
+          _seen_mp[$_pm]=1
+          match_patterns+=( "$_pm" )
+        fi
+        # Prefer a Frigate URL for TARGET_URL redirect after auto-login.
+        if ! is_frigate_url "$url"; then
+          url="$_pu"
+        fi
+      fi
+    done < <(_instance_playlist_urls "$id")
+    [ "${#match_patterns[@]}" -gt 0 ] || return 1
+  else
+    match_patterns=( "$(derive_match_pattern "$url")" )
+  fi
+  # Ensure auto-login TARGET_URL points to a Frigate slide (never a non-Frigate
+  # Slide 1 in a mixed playlist) regardless of which branch populated match_patterns.
+  if declare -p INSTANCE_URL_LIST >/dev/null 2>&1 && [ -n "${INSTANCE_URL_LIST[$id]:-}" ] \
+     && declare -F _instance_playlist_urls >/dev/null 2>&1 && declare -F is_frigate_url >/dev/null 2>&1 \
+     && ! is_frigate_url "$url"; then
+    local _fu
+    while IFS= read -r _fu; do
+      [ -n "$_fu" ] || continue
+      if is_frigate_url "$_fu"; then
+        url="$_fu"
+        break
+      fi
+    done < <(_instance_playlist_urls "$id")
+  fi
 
   # --- Compute initial CSS fallback dimensions from wlr-randr -----------
   local bw="${FRIGATE_BIRDSEYE_WIDTH:-}" bh="${FRIGATE_BIRDSEYE_HEIGHT:-}"
@@ -2068,18 +2369,21 @@ JS
   fi
 
   # --- manifest ---
-  local esc_match
-  esc_match=$(js_escape "$match_pattern")
+  local matches_json="" _mp _esc_mp
+  for _mp in "${match_patterns[@]}"; do
+    _esc_mp=$(js_escape "$_mp")
+    matches_json+="${matches_json:+, }\"$_esc_mp\""
+  done
   local -a entries=()
   if [ "$has_css" = "1" ] || [ "$has_helper_js" = "1" ]; then
-    local entry="    {"$'\n'"      \"matches\": [\"$esc_match\"],"$'\n'
+    local entry="    {"$'\n'"      \"matches\": [${matches_json}],"$'\n'
     [ "$has_css" = "1" ]       && entry+="      \"css\": [\"fullscreen.css\"],"$'\n'
     [ "$has_helper_js" = "1" ] && entry+="      \"js\": [\"frigate-helper.js\"],"$'\n'
     entry+="      \"run_at\": \"document_start\""$'\n'"    }"
     entries+=( "$entry" )
   fi
   if [ "$has_mse_shim" = "1" ]; then
-    local entry="    {"$'\n'"      \"matches\": [\"$esc_match\"],"$'\n'
+    local entry="    {"$'\n'"      \"matches\": [${matches_json}],"$'\n'
     entry+="      \"js\": [\"force-jsmpeg.js\"],"$'\n'
     entry+="      \"run_at\": \"document_start\","$'\n'
     entry+="      \"world\": \"MAIN\""$'\n'"    }"
@@ -2160,14 +2464,25 @@ write_waiting_page() {
   # Written inside the instance profile dir (not sticky /tmp) via atomic install
   # so Debian 13's fs.protected_regular=2 cannot reject root-vs-user overwrites.
   local id=$1
-  local url="${INSTANCE_URL[$id]}"
+  local url="${2:-}"
+  if [ -z "$url" ]; then
+    if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+      url="${INSTANCE_ACTIVE_URL[$id]}"
+    else
+      url="${INSTANCE_URL[$id]}"
+    fi
+  fi
+  local disp_url="$url"
+  if declare -F _redact_url_credentials >/dev/null 2>&1; then
+    disp_url=$(_redact_url_credentials "$url")
+  fi
   local base_dir="${INSTANCE_PROFILE_DIR[$id]:-/tmp}"
   local path="${base_dir%/}/kiosk-monitor-waiting-${id}.html"
   local esc_js esc_html tmp
   esc_js=$(js_escape "$url")
   # Escape </ so a URL containing </script> cannot break out of the script tag.
   esc_js=${esc_js//<\//<\\/}
-  esc_html=$(printf '%s' "$url" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')
+  esc_html=$(printf '%s' "$disp_url" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')
   tmp=$(mktemp)
   cat > "$tmp" <<HTML
 <!DOCTYPE html>
@@ -2226,17 +2541,20 @@ write_waiting_page() {
 </body>
 </html>
 HTML
-  chmod 0644 "$tmp"
+  chmod 0600 "$tmp"
   mkdir -p "$base_dir" 2>/dev/null || true
   if declare -F as_gui >/dev/null 2>&1; then
-    as_gui install -m 0644 "$tmp" "$path" 2>/dev/null || {
-      install -m 0644 "$tmp" "$path"
+    local tmp_dst="${path}.tmp.$$"
+    if as_gui sh -c 'umask 077; cat > "$1" && chmod 0600 "$1" && mv -f "$1" "$2"' _ "$tmp_dst" "$path" < "$tmp" 2>/dev/null; then
+      :
+    else
+      install -m 0600 "$tmp" "$path"
       if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ]; then
         chown "$GUI_USER":"$GUI_USER" "$path" 2>/dev/null || true
       fi
-    }
+    fi
   else
-    install -m 0644 "$tmp" "$path"
+    install -m 0600 "$tmp" "$path"
   fi
   rm -f "$tmp"
   printf 'file://%s\n' "$path"
@@ -2339,6 +2657,12 @@ build_chrome_flags() {
       cdp_port=$((cdp_port + id - 1))
     fi
     _flags_dst+=( "--remote-debugging-port=$cdp_port" "--remote-allow-origins=*" )
+  elif declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; then
+    # Internal localhost-only CDP for playlist navigation. Omit
+    # --remote-allow-origins=* so browser JS cannot hijack CDP; our Python
+    # stdlib client sends no Origin header and connects locally via
+    # $profile_root/DevToolsActivePort.
+    _flags_dst+=( --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 )
   fi
   [ "${IGNORE_TLS_ERRORS:-false}" = "true" ] && _flags_dst+=( --ignore-certificate-errors )
   [ -n "${CHROME_SCALE:-}" ] && _flags_dst+=( "--force-device-scale-factor=$CHROME_SCALE" )
@@ -2359,23 +2683,297 @@ build_chrome_flags() {
 resolve_chrome_launch_url() {
   local id=$1
   local url="${INSTANCE_URL[$id]}"
+  if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+    url="${INSTANCE_ACTIVE_URL[$id]}"
+  fi
   INSTANCE_ON_WAITING_PAGE[$id]="no"
   RESOLVED_LAUNCH_URL="$url"
   if [ "$WAIT_FOR_URL" = "true" ]; then
     case "$url" in
       http://*|https://*)
-        if ! health_check_instance "$id" >/dev/null 2>&1; then
-          local waiting_url
-          waiting_url=$(write_waiting_page "$id")
+        if ! health_check_instance "$id" "$url" >/dev/null 2>&1; then
+          # For playlists, try remaining slides before falling back to waiting page.
+          if declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; then
+            local -a _pl=()
+            mapfile -t _pl < <(_instance_playlist_urls "$id")
+            local _total="${#_pl[@]}" _cur="${INSTANCE_PLAYLIST_IDX[$id]:-0}" _off _ci _cu
+            for (( _off = 1; _off < _total; _off++ )); do
+              _ci=$(( (_cur + _off) % _total ))
+              _cu="${_pl[$_ci]}"
+              if health_check_instance "$id" "$_cu" >/dev/null 2>&1; then
+                INSTANCE_PLAYLIST_IDX[$id]="$_ci"
+                INSTANCE_ACTIVE_URL[$id]="$_cu"
+                RESOLVED_LAUNCH_URL="$_cu"
+                local _safe_cu="$_cu"
+                declare -F _redact_url_credentials >/dev/null 2>&1 && _safe_cu=$(_redact_url_credentials "$_cu")
+                log_instance "$id" "Initial slide unreachable — starting on reachable slide $((_ci + 1))/${_total}: $_safe_cu"
+                return 0
+              fi
+            done
+          fi
+          local waiting_url safe_url="$url"
+          declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
+          waiting_url=$(write_waiting_page "$id" "$url")
           INSTANCE_ON_WAITING_PAGE[$id]="yes"
           RESOLVED_LAUNCH_URL="$waiting_url"
-          log_instance "$id" "Target not reachable yet — launching with waiting page, JS will redirect when $url responds."
+          log_instance "$id" "Target not reachable yet — launching with waiting page, JS will redirect when $safe_url responds."
           return 0
         fi
         ;;
     esac
   fi
   return 0
+}
+
+# _chrome_cdp_navigate: navigate an active Chromium instance in-place over
+# localhost Chrome DevTools Protocol using pure Python 3 stdlib RFC-6455
+# WebSocket framing (zero browser restart, zero pip/apt deps).
+_chrome_cdp_navigate() {
+  local profile_dir=$1 target_url=$2 explicit_port=${3:-}
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$target_url"; then
+    return 1
+  fi
+  case "$target_url" in http://*|https://*) ;; *) return 1 ;; esac
+  local port=""
+  if [ -n "$explicit_port" ] && [[ "$explicit_port" =~ ^[0-9]+$ ]] \
+     && [ "$explicit_port" -ge 1 ] && [ "$explicit_port" -le 65535 ]; then
+    port="$explicit_port"
+  else
+    local port_file="${profile_dir%/}/DevToolsActivePort"
+    [ -r "$port_file" ] || return 1
+    IFS= read -r port < "$port_file" || true
+    port=$(printf '%s' "$port" | tr -d '\r\n[:space:]')
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  fi
+  command -v python3 >/dev/null 2>&1 || return 1
+  KM_CDP_PORT="$port" KM_CDP_URL="$target_url" python3 - <<'PY' 2>/dev/null
+import base64, hashlib, json, os, socket, struct, sys, time
+import urllib.request
+from urllib.parse import urlparse
+
+port = int(os.environ["KM_CDP_PORT"])
+target_url = os.environ["KM_CDP_URL"]
+deadline = time.monotonic() + 5.0
+
+def rem():
+    r = deadline - time.monotonic()
+    if r <= 0:
+        raise TimeoutError("CDP timeout")
+    return r
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(f"http://127.0.0.1:{port}/json/list", timeout=min(3.0, rem())) as resp:
+    targets = json.loads(resp.read().decode("utf-8", "replace"))
+
+if not isinstance(targets, list):
+    sys.exit(1)
+
+ws_url = ""
+for t in targets:
+    if not isinstance(t, dict) or t.get("type") != "page":
+        continue
+    u = str(t.get("url") or "")
+    if u.startswith("devtools://") or u.startswith("chrome-extension://"):
+        continue
+    if t.get("webSocketDebuggerUrl"):
+        ws_url = str(t["webSocketDebuggerUrl"])
+        break
+if not ws_url:
+    for t in targets:
+        if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+            ws_url = str(t["webSocketDebuggerUrl"])
+            break
+if not ws_url:
+    sys.exit(1)
+
+p = urlparse(ws_url)
+if p.scheme != "ws" or p.hostname not in ("127.0.0.1", "localhost"):
+    sys.exit(1)
+ws_port = p.port or port
+ws_path = p.path or "/"
+if p.query:
+    ws_path += "?" + p.query
+
+sock = socket.create_connection(("127.0.0.1", ws_port), timeout=rem())
+try:
+    sock.settimeout(rem())
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    # Omit Origin header intentionally so localhost CDP works without --remote-allow-origins=*.
+    req = (
+        f"GET {ws_path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{ws_port}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        sock.settimeout(rem())
+        chunk = sock.recv(4096)
+        if not chunk:
+            sys.exit(1)
+        buf.extend(chunk)
+        if len(buf) > 65536:
+            sys.exit(1)
+    hdr_end = buf.index(b"\r\n\r\n")
+    hdr_raw = bytes(buf[:hdr_end]).decode("iso-8859-1", "replace")
+    buf = buf[hdr_end + 4:]
+    hdr_lines = hdr_raw.split("\r\n")
+    if not hdr_lines or " 101 " not in hdr_lines[0]:
+        sys.exit(1)
+    expected_accept = base64.b64encode(
+        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+    ).decode("ascii")
+    hdrs = {}
+    for ln in hdr_lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+    if hdrs.get("sec-websocket-accept") != expected_accept:
+        sys.exit(1)
+
+    def send_frame(opcode, payload_bytes):
+        mask = os.urandom(4)
+        n = len(payload_bytes)
+        header = bytearray([0x80 | opcode])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload_bytes))
+        sock.settimeout(rem())
+        sock.sendall(bytes(header) + mask + masked)
+
+    def read_exact(n):
+        while len(buf) < n:
+            sock.settimeout(rem())
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise EOFError("ws closed")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    def recv_message():
+        parts = []
+        while True:
+            b1, b2 = read_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", read_exact(8))[0]
+            if length > 4 * 1024 * 1024:
+                raise ValueError("frame too large")
+            mkey = read_exact(4) if masked else None
+            payload = read_exact(length)
+            if mkey:
+                payload = bytes(b ^ mkey[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping
+                send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                raise EOFError("ws close")
+            parts.append(payload)
+            if fin:
+                return b"".join(parts)
+
+    cmd = json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": target_url}}).encode("utf-8")
+    send_frame(0x1, cmd)
+
+    while True:
+        raw_msg = recv_message()
+        try:
+            msg = json.loads(raw_msg.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == 1:
+            if "error" in msg:
+                sys.exit(1)
+            res = msg.get("result")
+            if isinstance(res, dict) and res.get("errorText"):
+                sys.exit(1)
+            sys.exit(0)
+finally:
+    try:
+        sock.close()
+    except Exception:
+        pass
+PY
+}
+
+_rotate_playlist_instance() {
+  local id=$1 now=$2
+  _instance_playlist_active "$id" || return 0
+  local interval="${INSTANCE_ROTATE_INTERVAL[$id]:-0}"
+  local -a slides=()
+  mapfile -t slides < <(_instance_playlist_urls "$id")
+  local total="${#slides[@]}"
+  [ "$total" -gt 1 ] || return 0
+  local cur_idx="${INSTANCE_PLAYLIST_IDX[$id]:-0}"
+  [[ "$cur_idx" =~ ^[0-9]+$ ]] || cur_idx=0
+  local next_idx=-1 next_url="" off ci cu safe_cu
+  for (( off = 1; off <= total; off++ )); do
+    ci=$(( (cur_idx + off) % total ))
+    cu="${slides[$ci]}"
+    if health_check_instance "$id" "$cu" >/dev/null 2>&1; then
+      next_idx="$ci"
+      next_url="$cu"
+      break
+    fi
+    safe_cu=$(_redact_url_credentials "$cu")
+    debug_instance "$id" "playlist: skipping unreachable slide $((ci + 1))/${total} ($safe_cu)"
+  done
+  if [ "$next_idx" -lt 0 ]; then
+    log_instance "$id" "playlist: all ${total} slides unreachable — holding current view"
+    INSTANCE_NEXT_ROTATE[$id]=$((now + interval))
+    return 0
+  fi
+  if [ "$next_idx" -eq "$cur_idx" ] && [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" != "yes" ]; then
+    debug_instance "$id" "playlist: only current slide $((cur_idx + 1))/${total} is reachable — staying put"
+    INSTANCE_NEXT_ROTATE[$id]=$((now + interval))
+    return 0
+  fi
+  local explicit_port=""
+  if [ -n "${DEVTOOLS_REMOTE_PORT:-}" ] && [[ "$DEVTOOLS_REMOTE_PORT" =~ ^[0-9]+$ ]]; then
+    explicit_port="$DEVTOOLS_REMOTE_PORT"
+    if [[ "$id" =~ ^[0-9]+$ ]] && [ "$id" -gt 1 ]; then
+      explicit_port=$((explicit_port + id - 1))
+    fi
+  fi
+  local safe_next
+  safe_next=$(_redact_url_credentials "$next_url")
+  if _chrome_cdp_navigate "${INSTANCE_PROFILE_DIR[$id]}" "$next_url" "$explicit_port"; then
+    INSTANCE_PLAYLIST_IDX[$id]="$next_idx"
+    INSTANCE_ACTIVE_URL[$id]="$next_url"
+    INSTANCE_ON_WAITING_PAGE[$id]="no"
+    INSTANCE_LAST_HASH[$id]=""
+    INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_FAIL_COUNT[$id]=0
+    INSTANCE_FIRST_FRAME_SEEN[$id]="no"
+    INSTANCE_NEXT_ROTATE[$id]=$((now + interval))
+    log_instance "$id" "playlist rotated to slide $((next_idx + 1))/${total}: $safe_next"
+    return 0
+  fi
+  log_instance "$id" "playlist CDP navigation failed for slide $((next_idx + 1))/${total} ($safe_next) — restarting instance"
+  INSTANCE_PLAYLIST_IDX[$id]="$next_idx"
+  INSTANCE_ACTIVE_URL[$id]="$next_url"
+  INSTANCE_NEXT_ROTATE[$id]=$((now + interval))
+  record_restart_instance "$id"
+  return 1
 }
 
 launch_chrome_instance() {
@@ -2402,15 +3000,18 @@ launch_chrome_instance() {
   fi
 
   cleanup_stray_processes "$id"
+  rm -f "$profile_root/DevToolsActivePort" 2>/dev/null || true
 
   resolve_chrome_launch_url "$id"
   local launch_url="$RESOLVED_LAUNCH_URL"
 
   local -a flags=()
   build_chrome_flags "$id" flags "$profile_root" "$x" "$y" "$w" "$h"
-  flags+=( "$launch_url" )
+  flags+=( -- "$launch_url" )
 
-  log_instance "$id" "Launching Chromium on $name (${w}x${h}+${x}+${y}) → $launch_url"
+  local safe_launch_url="$launch_url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_launch_url=$(_redact_url_credentials "$launch_url")
+  log_instance "$id" "Launching Chromium on $name (${w}x${h}+${x}+${y}) → $safe_launch_url"
   # Close FD 200 (flock) so Chromium children never hold the daemon lock.
   as_gui "$chrome" "${flags[@]}" >/dev/null 2>&1 200>&- &
   local launcher_pid=$!
@@ -2531,9 +3132,11 @@ launch_vlc_instance() {
     set +f
     flags+=( "${extra[@]}" )
   fi
-  flags+=( "$url" )
+  flags+=( -- "$url" )
 
-  log_instance "$id" "Launching VLC on $name (${w}x${h}+${x}+${y}) → $url"
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
+  log_instance "$id" "Launching VLC on $name (${w}x${h}+${x}+${y}) → $safe_url"
   # exec -a sets argv[0] so the process (and its X11 WM_CLASS res_name in
   # most toolkits) matches ${INSTANCE_CLASS[$id]}, which lines up with the
   # labwc window rule below.
@@ -2658,6 +3261,9 @@ launch_instance() {
   # other on the desktop. Best-effort; bounded by WAYLAND_MAP_TIMEOUT.
   if [ "${#INSTANCES[@]}" -ge 2 ] && [ -n "${INSTANCE_OUTPUT[$id]:-}" ]; then
     wait_for_window_mapped "$id"
+  fi
+  if declare -F _instance_playlist_active >/dev/null 2>&1 && _instance_playlist_active "$id"; then
+    INSTANCE_NEXT_ROTATE[$id]=$(( $(date +%s) + ${INSTANCE_ROTATE_INTERVAL[$id]:-0} ))
   fi
   return "$rc"
 }
@@ -3097,8 +3703,8 @@ instance_runtime_verdict() {
   if [ "$(( ${INSTANCE_FAIL_COUNT[$id]:-0} * 2 ))" -ge "$hret" ]; then printf 'source-unreachable'; return; fi
   if ! instance_placement_ok "$id"; then printf 'wrong-output'; return; fi
   local sth="${INSTANCE_STALL_THRESHOLD[$id]:-${STALL_RETRIES:-3}}"
-  [[ "$sth" =~ ^[0-9]+$ ]] && [ "$sth" -ge 1 ] || sth=3
-  if [ "$(( ${INSTANCE_STALL_COUNT[$id]:-0} * 2 ))" -ge "$sth" ]; then printf 'stalling'; return; fi
+  [[ "$sth" =~ ^[0-9]+$ ]] || sth=3
+  if [ "$sth" -gt 0 ] && [ "$(( ${INSTANCE_STALL_COUNT[$id]:-0} * 2 ))" -ge "$sth" ]; then printf 'stalling'; return; fi
   if [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then printf 'waiting-for-target'; return; fi
   printf 'healthy'
 }
@@ -3234,18 +3840,42 @@ _should_scheduled_recycle() {
 # 13-hour dead-source outage with the desktop on screen). Atomic
 # tmp+rename; consumed read-only by status_self.
 write_runtime_state() {
-  local tmp id window
+  local tmp id window active_u pl_idx pl_len remote_u
   tmp="${STATE_FILE}.tmp.$$"
   {
     printf 'STATE_TIME=%s\n' "$(date +%s)"
     printf 'STATE_VERSION=%s\n' "$SCRIPT_VERSION"
     printf 'STATE_IDS=%s\n' "${INSTANCES[*]}"
+    remote_u=""
+    if [ -n "${REMOTE_CONFIG_LAST_URL:-${REMOTE_CONFIG_URL:-}}" ]; then
+      remote_u="${REMOTE_CONFIG_LAST_URL:-$REMOTE_CONFIG_URL}"
+      declare -F _redact_url_credentials >/dev/null 2>&1 && remote_u=$(_redact_url_credentials "$remote_u")
+    fi
+    printf 'STATE_REMOTE_STATUS=%s\n' "${REMOTE_CONFIG_STATUS:-disabled}"
+    printf 'STATE_REMOTE_SOURCE=%s\n' "${REMOTE_CONFIG_SOURCE:-local}"
+    printf 'STATE_REMOTE_LAST_SYNC=%s\n' "${REMOTE_CONFIG_LAST_SYNC:-0}"
+    printf 'STATE_REMOTE_URL=%s\n' "$remote_u"
     for id in "${INSTANCES[@]}"; do
       case "${INSTANCE_WINDOW_ABSENT[$id]:-}" in
         yes) window="absent" ;;
         no)  window="mapped" ;;
         *)   window="unknown" ;;
       esac
+      active_u="${INSTANCE_URL[$id]:-}"
+      if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+        active_u="${INSTANCE_ACTIVE_URL[$id]}"
+      fi
+      declare -F _redact_url_credentials >/dev/null 2>&1 && active_u=$(_redact_url_credentials "$active_u")
+      pl_idx=0
+      pl_len=1
+      if declare -p INSTANCE_PLAYLIST_IDX >/dev/null 2>&1; then
+        pl_idx="${INSTANCE_PLAYLIST_IDX[$id]:-0}"
+      fi
+      if declare -p INSTANCE_PLAYLIST_LEN >/dev/null 2>&1; then
+        pl_len="${INSTANCE_PLAYLIST_LEN[$id]:-1}"
+      fi
+      [[ "$pl_idx" =~ ^[0-9]+$ ]] || pl_idx=0
+      [[ "$pl_len" =~ ^[0-9]+$ ]] && [ "$pl_len" -ge 1 ] || pl_len=1
       printf 'STATE_%s_MODE=%s\n' "$id" "${INSTANCE_MODE[$id]:-}"
       printf 'STATE_%s_TARGET=%s\n' "$id" "${INSTANCE_OUTPUT[$id]:-}"
       printf 'STATE_%s_ACTUAL=%s\n' "$id" "${INSTANCE_ACTUAL_OUTPUT[$id]:-unknown}"
@@ -3253,6 +3883,9 @@ write_runtime_state() {
       printf 'STATE_%s_HEALTH_FAILS=%s\n' "$id" "${INSTANCE_FAIL_COUNT[$id]:-0}"
       printf 'STATE_%s_STALL=%s\n' "$id" "${INSTANCE_STALL_COUNT[$id]:-0}"
       printf 'STATE_%s_RSS_MB=%s\n' "$id" "${INSTANCE_RSS_MB[$id]:-0}"
+      printf 'STATE_%s_ACTIVE_URL=%s\n' "$id" "$active_u"
+      printf 'STATE_%s_PLAYLIST_INDEX=%s\n' "$id" "$((pl_idx + 1))"
+      printf 'STATE_%s_PLAYLIST_TOTAL=%s\n' "$id" "$pl_len"
       printf 'STATE_%s_VERDICT=%s\n' "$id" "$(instance_runtime_verdict "$id")"
     done
   } >"$tmp" 2>/dev/null || { rm -f "$tmp"; _warn_runtime_state_once; return 1; }
@@ -3313,17 +3946,29 @@ vlc_rtsp_health_enabled() {
 probe_rtsp_url() {
   local url=$1
   local total="${HEALTH_TOTAL_TIMEOUT:-8}"
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$url"; then
+    return 1
+  fi
   command -v ffprobe >/dev/null 2>&1 || return 0
   local out
   out=$(timeout "$((total + 4))" ffprobe -v quiet -rtsp_transport tcp \
     -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 \
-    "$url" 2>/dev/null) || return 1
+    -- "$url" 2>/dev/null) || return 1
   [[ "$out" == *video* ]]
 }
 
 health_check_instance() {
   local id=$1
-  local url="${INSTANCE_URL[$id]}"
+  local url="${2:-}"
+  if [ -z "$url" ]; then
+    if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+      url="${INSTANCE_ACTIVE_URL[$id]}"
+    else
+      url="${INSTANCE_URL[$id]}"
+    fi
+  fi
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
   if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then
     # http(s) sources for vlc keep the historic no-probe behaviour (GCS
     # returns 403 to HEAD, playlists 404 mid-rotation) — process liveness
@@ -3334,7 +3979,7 @@ health_check_instance() {
       rtsp://*|rtsps://*)
         vlc_rtsp_health_enabled || return 0
         probe_rtsp_url "$url" && return 0
-        log_instance "$id" "RTSP probe failed for $url"
+        log_instance "$id" "RTSP probe failed for $safe_url"
         return 1
         ;;
       *) return 0 ;;
@@ -3344,6 +3989,10 @@ health_check_instance() {
     http://*|https://*) ;;
     *) return 0 ;;
   esac
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$url"; then
+    log_instance "$id" "Health check rejected unsafe URL ($safe_url)"
+    return 1
+  fi
   local connect="${HEALTH_CONNECT_TIMEOUT:-3}"
   local total="${HEALTH_TOTAL_TIMEOUT:-8}"
   local mode code rc
@@ -3351,9 +4000,9 @@ health_check_instance() {
   [ "${IGNORE_TLS_ERRORS:-false}" = "true" ] && tls_args+=( -k )
   for mode in head get; do
     if [ "$mode" = head ]; then
-      cmd=( curl -sS -I "${tls_args[@]}" --connect-timeout "$connect" --max-time "$total" -o /dev/null -w "%{http_code}" "$url" )
+      cmd=( curl -sS -I "${tls_args[@]}" --connect-timeout "$connect" --max-time "$total" -o /dev/null -w "%{http_code}" -- "$url" )
     else
-      cmd=( curl -sS "${tls_args[@]}" --connect-timeout "$connect" --max-time "$total" -o /dev/null -w "%{http_code}" "$url" )
+      cmd=( curl -sS "${tls_args[@]}" --connect-timeout "$connect" --max-time "$total" -o /dev/null -w "%{http_code}" -- "$url" )
     fi
     rc=0
     code=$("${cmd[@]}" 2>/dev/null) || rc=$?
@@ -3362,14 +4011,20 @@ health_check_instance() {
     fi
     debug_instance "$id" "health ${mode^^} -> $code"
     [ "$code" -ge 200 ] 2>/dev/null && [ "$code" -lt 400 ] 2>/dev/null && return 0
+    if [ "${HEALTH_ACCEPT_AUTH_REQUIRED:-true}" = "true" ] \
+       && { [ "$code" = "401" ] || [ "$code" = "403" ]; }; then
+      return 0
+    fi
   done
-  log_instance "$id" "Health check failed for $url (last HTTP $code)"
+  log_instance "$id" "Health check failed for $safe_url (last HTTP $code)"
   return 1
 }
 
 wait_for_url_ready_instance() {
   local id=$1
   local url="${INSTANCE_URL[$id]}"
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
   local timeout="${WAIT_FOR_URL_TIMEOUT:-0}"
   if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then
     # Only rtsp:// gets a startup gate for vlc — http(s) has no reliable
@@ -3398,10 +4053,10 @@ wait_for_url_ready_instance() {
   start=$(date +%s)
   while true; do
     if health_check_instance "$id"; then
-      log_instance "$id" "Target $url reachable — continuing."
+      log_instance "$id" "Target $safe_url reachable — continuing."
       return 0
     fi
-    log_instance "$id" "target $url still down…"
+    log_instance "$id" "target $safe_url still down…"
     sleep 1
     now=$(date +%s)
     if [ "$timeout" -gt 0 ] && [ "$((now - start))" -ge "$timeout" ]; then
@@ -3567,6 +4222,8 @@ setup_instances() {
   INSTANCES=( 1 )
   INSTANCE_MODE[1]="$MODE"
   INSTANCE_URL[1]="$URL"
+  INSTANCE_URL_LIST[1]="${URL_LIST:-}"
+  INSTANCE_ROTATE_INTERVAL[1]="${URL_ROTATE_INTERVAL:-0}"
   INSTANCE_OUTPUT[1]="$OUTPUT"
   INSTANCE_FORCE_RESOLUTION[1]="$FORCE_RESOLUTION"
   INSTANCE_FORCE_ROTATION[1]="$FORCE_ROTATION"
@@ -3574,12 +4231,32 @@ setup_instances() {
     INSTANCES+=( 2 )
     INSTANCE_MODE[2]="$MODE2"
     INSTANCE_URL[2]="${URL2:-}"
+    INSTANCE_URL_LIST[2]="${URL_LIST_2:-}"
+    INSTANCE_ROTATE_INTERVAL[2]="${URL_ROTATE_INTERVAL_2:-0}"
     INSTANCE_OUTPUT[2]="$OUTPUT2"
     INSTANCE_FORCE_RESOLUTION[2]="$FORCE_RESOLUTION_2"
     INSTANCE_FORCE_ROTATION[2]="$FORCE_ROTATION_2"
   fi
   local id
+  local -a _pl_urls=()
   for id in "${INSTANCES[@]}"; do
+    _pl_urls=()
+    if declare -F _instance_playlist_urls >/dev/null 2>&1; then
+      mapfile -t _pl_urls < <(_instance_playlist_urls "$id")
+    elif [ -n "${INSTANCE_URL[$id]:-}" ]; then
+      _pl_urls=( "${INSTANCE_URL[$id]}" )
+    fi
+    if [ "${#_pl_urls[@]}" -gt 0 ]; then
+      INSTANCE_URL[$id]="${_pl_urls[0]}"
+      INSTANCE_ACTIVE_URL[$id]="${_pl_urls[0]}"
+      INSTANCE_PLAYLIST_LEN[$id]="${#_pl_urls[@]}"
+    else
+      INSTANCE_ACTIVE_URL[$id]="${INSTANCE_URL[$id]:-}"
+      INSTANCE_PLAYLIST_LEN[$id]=1
+    fi
+    INSTANCE_PLAYLIST_IDX[$id]=0
+    INSTANCE_NEXT_ROTATE[$id]=0
+    INSTANCE_FRIGATE_MATCHES[$id]=""
     INSTANCE_PID[$id]=""
     INSTANCE_LAST_HASH[$id]=""
     INSTANCE_STALL_COUNT[$id]=0
@@ -3641,33 +4318,47 @@ _url_looks_like_media_for_vlc() {
 
 _validate_instance_url() {
   local label=$1 mode=$2 url=$3
+  local safe_url="$url"
+  declare -F _redact_url_credentials >/dev/null 2>&1 && safe_url=$(_redact_url_credentials "$url")
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$url"; then
+    echo "Config error: $label='$safe_url' cannot start with '-' or contain whitespace/control characters." >&2
+    return 1
+  fi
   case "$url" in
     http://*|https://*|rtsp://*|rtsps://*|rtmp://*|rtmps://*|udp://*|file://*|/*) ;;
-    *) echo "Config warning: $label='$url' has no recognised scheme." >&2; return 0 ;;
+    *) echo "Config warning: $label='$safe_url' has no recognised scheme." >&2; return 0 ;;
   esac
   if [ "$mode" = "vlc" ]; then
     case "$url" in
       http://*|https://*)
         if ! _url_looks_like_media_for_vlc "$url"; then
-          echo "Config warning: $label='$url' looks like an HTTP web page rather than a media stream — VLC needs a media container (mp4/m3u8/etc) or RTSP/RTMP/UDP. Issue #1 reporter hit this exact mis-config: VLC stayed running but never decoded a frame, the screen-hash watchdog called it frozen, and the kiosk restart-looped. If you're trying to display Frigate Birdseye via VLC, point this at the go2rtc RTSP stream — e.g. rtsp://<frigate>:8554/birdseye." >&2
+          echo "Config warning: $label='$safe_url' looks like an HTTP web page rather than a media stream — VLC needs a media container (mp4/m3u8/etc) or RTSP/RTMP/UDP. Issue #1 reporter hit this exact mis-config: VLC stayed running but never decoded a frame, the screen-hash watchdog called it frozen, and the kiosk restart-looped. If you're trying to display Frigate Birdseye via VLC, point this at the go2rtc RTSP stream — e.g. rtsp://<frigate>:8554/birdseye." >&2
         fi
         ;;
     esac
   fi
+  return 0
 }
 
 validate_runtime_config() {
-  local errors=0
+  local errors=0 u
+  local -a urls1=() urls2=()
   # instance 1
   case "$MODE" in
     chrome|vlc) ;;
     *) echo "Config error: MODE must be 'chrome' or 'vlc' (got '$MODE')" >&2; errors=$((errors+1)) ;;
   esac
-  if [ -z "${URL:-}" ]; then
+  local lbl1="URL" lbl2="URL2"
+  [ -n "${URL_LIST:-}" ] && lbl1="URL_LIST"
+  [ -n "${URL_LIST_2:-}" ] && lbl2="URL_LIST_2"
+  mapfile -t urls1 < <(_split_url_list "${URL_LIST:-}" "${URL:-}")
+  if [ "${#urls1[@]}" -eq 0 ]; then
     echo "Config error: URL is required for instance 1." >&2
     errors=$((errors+1))
   else
-    _validate_instance_url URL "$MODE" "$URL"
+    for u in "${urls1[@]}"; do
+      _validate_instance_url "$lbl1" "$MODE" "$u" || errors=$((errors+1))
+    done
   fi
   # instance 2
   if [ -n "${MODE2:-}" ]; then
@@ -3675,11 +4366,14 @@ validate_runtime_config() {
       chrome|vlc) ;;
       *) echo "Config error: MODE2 must be 'chrome', 'vlc', or empty (got '$MODE2')" >&2; errors=$((errors+1)) ;;
     esac
-    if [ -z "${URL2:-}" ]; then
+    mapfile -t urls2 < <(_split_url_list "${URL_LIST_2:-}" "${URL2:-}")
+    if [ "${#urls2[@]}" -eq 0 ]; then
       echo "Config error: URL2 is required when MODE2 is set." >&2
       errors=$((errors+1))
     else
-      _validate_instance_url URL2 "$MODE2" "$URL2"
+      for u in "${urls2[@]}"; do
+        _validate_instance_url "$lbl2" "$MODE2" "$u" || errors=$((errors+1))
+      done
     fi
     if [ -n "${OUTPUT:-}" ] && [ -n "${OUTPUT2:-}" ] && [ "$OUTPUT" = "$OUTPUT2" ]; then
       echo "Config warning: OUTPUT and OUTPUT2 are both '$OUTPUT'; the two instances will overlap on the same display." >&2
@@ -4277,11 +4971,15 @@ EOF
     emit_config_line GUI_USER     "${GUI_USER:-}"
     emit_config_line MODE         "${MODE:-chrome}"
     emit_config_line URL          "${URL:-$DEFAULT_URL}"
+    emit_config_line URL_LIST     "${URL_LIST:-}"
+    emit_config_line URL_ROTATE_INTERVAL "${URL_ROTATE_INTERVAL:-0}"
     emit_config_line OUTPUT       "${OUTPUT:-}"
     emit_config_line FORCE_RESOLUTION "${FORCE_RESOLUTION:-}"
     emit_config_line FORCE_ROTATION   "${FORCE_ROTATION:-}"
     emit_config_line MODE2        "${MODE2:-}"
     emit_config_line URL2         "${URL2:-}"
+    emit_config_line URL_LIST_2   "${URL_LIST_2:-}"
+    emit_config_line URL_ROTATE_INTERVAL_2 "${URL_ROTATE_INTERVAL_2:-0}"
     emit_config_line OUTPUT2      "${OUTPUT2:-}"
     emit_config_line FORCE_RESOLUTION_2 "${FORCE_RESOLUTION_2:-}"
     emit_config_line FORCE_ROTATION_2   "${FORCE_ROTATION_2:-}"
@@ -4323,6 +5021,7 @@ EOF
     emit_config_line HEALTH_INTERVAL "${HEALTH_INTERVAL:-30}"
     emit_config_line HEALTH_CONNECT_TIMEOUT "${HEALTH_CONNECT_TIMEOUT:-3}"
     emit_config_line HEALTH_TOTAL_TIMEOUT "${HEALTH_TOTAL_TIMEOUT:-8}"
+    emit_config_line HEALTH_ACCEPT_AUTH_REQUIRED "${HEALTH_ACCEPT_AUTH_REQUIRED:-true}"
     emit_config_line STALL_RETRIES "${STALL_RETRIES:-3}"
     emit_config_line VLC_STALL_RETRIES "${VLC_STALL_RETRIES:-20}"
     emit_config_line HEALTH_RETRIES "${HEALTH_RETRIES:-6}"
@@ -4362,6 +5061,11 @@ EOF
     emit_config_line DISPLAY_OFF_AT "${DISPLAY_OFF_AT:-}"
     emit_config_line DISPLAY_ON_AT "${DISPLAY_ON_AT:-}"
     emit_config_line SERVICE_MEMORY_MAX "${SERVICE_MEMORY_MAX:-}"
+    emit_config_line REMOTE_CONFIG_URL "${REMOTE_CONFIG_URL:-}"
+    emit_config_line REMOTE_CONFIG_INTERVAL "${REMOTE_CONFIG_INTERVAL:-300}"
+    emit_config_line REMOTE_CONFIG_AUTH_FILE "${REMOTE_CONFIG_AUTH_FILE:-}"
+    emit_config_line REMOTE_CONFIG_SHA256 "${REMOTE_CONFIG_SHA256:-}"
+    emit_config_line REMOTE_CONFIG_ALLOW_INSECURE_HTTP "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
     emit_config_line LOCK_FILE "${LOCK_FILE:-/var/lock/kiosk-monitor.lock}"
     emit_config_line STATE_FILE "${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
     emit_config_line INSTALL_DIR "${INSTALL_DIR:-/usr/local/bin}"
@@ -4542,7 +5246,9 @@ install_self() {
 
   local url_override="" gui_override="" mode_override=""
   local output_override="" mode2_override="" url2_override="" output2_override=""
-  local autostart="yes" skip_apt="no" jsmpeg_override=""
+  local autostart="yes" skip_apt="no" jsmpeg_override="" no_interactive="no"
+  local config_existed="no"
+  [ -f "$CONFIG_FILE" ] && config_existed="yes"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --url)        shift; url_override="${1:-}";      [ -n "$url_override" ]     || { echo 'Error: --url requires a value' >&2; exit 1; } ;;
@@ -4560,6 +5266,7 @@ install_self() {
                     case "$mode_override" in chromium|chrome) mode_override="chrome" ;; vlc) ;; *) echo "Error: unsupported --browser '$1' (expected chrome or vlc)" >&2; exit 1 ;; esac ;;
       --gui-user|--user) shift; gui_override="${1:-}"; [ -n "$gui_override" ]     || { echo 'Error: --gui-user requires a value' >&2; exit 1; } ;;
       --no-start)   autostart="no" ;;
+      --no-interactive) no_interactive="yes" ;;
       --skip-apt)   skip_apt="yes" ;;
       --chrome-via-jsmpeg)      jsmpeg_override="true"  ;;
       --no-chrome-via-jsmpeg)   jsmpeg_override="false" ;;
@@ -4622,6 +5329,26 @@ install_self() {
   if dep=$(tailscaled_dependency_unit); then service_dependency="$dep"; fi
   write_service_unit "$effective_gui" "$runtime_dir" "$wayland_display" "$SERVICE_PATH" "$service_dependency"
   systemctl daemon-reload
+  # On an interactive TTY with no --url/--url2 and no prior config, offer the
+  # TUI (including Quick-Start Presets) before starting on the placeholder URL.
+  if [ "$autostart" = "yes" ] && [ "$no_interactive" = "no" ] \
+     && [ "$config_existed" = "no" ] && [ -z "$url_override" ] && [ -z "$url2_override" ] \
+     && [ -t 0 ] && [ -t 1 ] && command -v whiptail >/dev/null 2>&1; then
+    systemctl enable kiosk-monitor.service
+    echo "kiosk-monitor installed (config: $CONFIG_FILE)."
+    local ans=""
+    if read -r -p "No --url specified. Open interactive setup menu (--configure) now? [Y/n] " ans; then
+      case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
+        ""|y|yes)
+          configure_self
+          return 0
+          ;;
+      esac
+    fi
+    systemctl start kiosk-monitor.service
+    echo 'kiosk-monitor service started.'
+    return 0
+  fi
   if [ "$autostart" = "yes" ]; then
     systemctl enable --now kiosk-monitor.service
     echo 'kiosk-monitor installed and started.'
@@ -4635,7 +5362,7 @@ download_component() {
   local source=$1 destination=$2 mode=${3:-0644} tmp
   need_cmd curl; need_cmd install
   tmp=$(mktemp)
-  if ! curl -fsSL --connect-timeout 10 --max-time 60 "${BASE_URL%/}/$source" -o "$tmp"; then
+  if ! curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp" -- "${BASE_URL%/}/$source"; then
     printf 'Error: failed to download %s from %s\n' "$source" "$BASE_URL" >&2
     rm -f "$tmp"; return 1
   fi
@@ -4662,7 +5389,7 @@ fetch_remote_version() {
   need_cmd curl
   local tmp ver=""
   tmp=$(mktemp)
-  if curl -fsSL --connect-timeout 10 --max-time 30 "${BASE_URL%/}/kiosk-monitor.sh" -o "$tmp" 2>/dev/null; then
+  if curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp" -- "${BASE_URL%/}/kiosk-monitor.sh" 2>/dev/null; then
     ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp" 2>/dev/null | sed -E 's/^SCRIPT_VERSION="?([^"]+)"?.*$/\1/' || true)
   fi
   rm -f "$tmp"
@@ -4942,7 +5669,9 @@ _wt_yesno() {
 # TUI state (script-scope so submenus can mutate without juggling globals).
 # ======================================================================
 TUI_MODE=""; TUI_URL=""; TUI_OUTPUT=""; TUI_RES=""; TUI_ROT=""
+TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL=""
 TUI_MODE2=""; TUI_URL2=""; TUI_OUTPUT2=""; TUI_RES2=""; TUI_ROT2=""
+TUI_URL_LIST_2=""; TUI_URL_ROTATE_INTERVAL_2=""
 TUI_FRIGATE_DARK=""; TUI_FRIGATE_THEME=""; TUI_FRIGATE_AUTOFILL=""
 TUI_FRIGATE_HIDE_CHROME=""
 TUI_FRIGATE_WIDTH=""; TUI_FRIGATE_HEIGHT=""; TUI_FRIGATE_MARGIN=""
@@ -4952,13 +5681,16 @@ TUI_CHROME_VIA_JSMPEG=""
 TUI_CHROME_SCALE=""; TUI_CHROME_EXTRA_ARGS=""
 TUI_GUI_USER=""
 TUI_HEALTH_INTERVAL=""; TUI_SCREEN_DELAY=""; TUI_STALL_RETRIES=""
-TUI_VLC_STALL_RETRIES=""; TUI_HEALTH_RETRIES=""
+TUI_VLC_STALL_RETRIES=""; TUI_HEALTH_RETRIES=""; TUI_HEALTH_ACCEPT_AUTH=""
 TUI_MIN_UPTIME=""; TUI_SESSION_WAIT=""; TUI_WAYLAND_WAIT=""
 TUI_MAX_MEM_MB=""; TUI_RESTART_SCHEDULE=""
 TUI_DISPLAY_OFF_AT=""; TUI_DISPLAY_ON_AT=""; TUI_SERVICE_MEMORY_MAX=""
 TUI_LOG_MAX_BYTES=""; TUI_LOG_ROTATE_KEEP=""
 TUI_PROFILE_TMPFS=""; TUI_PROFILE_SYNC_BACK=""
 TUI_VLC_LOOP=""; TUI_VLC_NO_AUDIO=""; TUI_VLC_NETWORK_CACHING=""
+TUI_REMOTE_CONFIG_URL=""; TUI_REMOTE_CONFIG_INTERVAL=""
+TUI_REMOTE_CONFIG_AUTH_FILE=""; TUI_REMOTE_CONFIG_SHA256=""
+TUI_REMOTE_CONFIG_ALLOW_HTTP=""
 TUI_DIRTY="no"
 declare -a TUI_OUTPUT_TAGS=()
 
@@ -4970,8 +5702,10 @@ _tui_load_config() {
   fi
   apply_legacy_config_aliases
   TUI_MODE="${MODE:-chrome}";        TUI_URL="${URL:-}";        TUI_OUTPUT="${OUTPUT:-}"
+  TUI_URL_LIST="${URL_LIST:-}";      TUI_URL_ROTATE_INTERVAL="${URL_ROTATE_INTERVAL:-0}"
   TUI_RES="${FORCE_RESOLUTION:-}";   TUI_ROT="${FORCE_ROTATION:-}"
   TUI_MODE2="${MODE2:-}";            TUI_URL2="${URL2:-}";      TUI_OUTPUT2="${OUTPUT2:-}"
+  TUI_URL_LIST_2="${URL_LIST_2:-}";  TUI_URL_ROTATE_INTERVAL_2="${URL_ROTATE_INTERVAL_2:-0}"
   TUI_RES2="${FORCE_RESOLUTION_2:-}"; TUI_ROT2="${FORCE_ROTATION_2:-}"
   TUI_FRIGATE_DARK="${FRIGATE_DARK_MODE:-}"
   TUI_FRIGATE_THEME="${FRIGATE_THEME:-}"
@@ -4993,6 +5727,7 @@ _tui_load_config() {
   TUI_STALL_RETRIES="${STALL_RETRIES:-3}"
   TUI_VLC_STALL_RETRIES="${VLC_STALL_RETRIES:-20}"
   TUI_HEALTH_RETRIES="${HEALTH_RETRIES:-6}"
+  TUI_HEALTH_ACCEPT_AUTH="${HEALTH_ACCEPT_AUTH_REQUIRED:-true}"
   TUI_MIN_UPTIME="${MIN_UPTIME_BEFORE_START:-60}"
   TUI_SESSION_WAIT="${GUI_SESSION_WAIT_TIMEOUT:-300}"
   TUI_WAYLAND_WAIT="${WAYLAND_READY_TIMEOUT:-300}"
@@ -5008,6 +5743,11 @@ _tui_load_config() {
   TUI_VLC_LOOP="${VLC_LOOP:-true}"
   TUI_VLC_NO_AUDIO="${VLC_NO_AUDIO:-false}"
   TUI_VLC_NETWORK_CACHING="${VLC_NETWORK_CACHING:-}"
+  TUI_REMOTE_CONFIG_URL="${REMOTE_CONFIG_URL:-}"
+  TUI_REMOTE_CONFIG_INTERVAL="${REMOTE_CONFIG_INTERVAL:-300}"
+  TUI_REMOTE_CONFIG_AUTH_FILE="${REMOTE_CONFIG_AUTH_FILE:-}"
+  TUI_REMOTE_CONFIG_SHA256="${REMOTE_CONFIG_SHA256:-}"
+  TUI_REMOTE_CONFIG_ALLOW_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}"
   TUI_DIRTY="no"
 }
 
@@ -5070,20 +5810,24 @@ _tui_output_picker() {
 }
 
 _tui_edit_instance() {
-  # args: id (1 or 2), vref_mode, vref_url, vref_output, vref_res, vref_rot
+  # args: id (1 or 2), vref_mode, vref_url, vref_output, vref_res, vref_rot, vref_list, vref_rotiv
   local id=$1
   # shellcheck disable=SC2034  # referenced via nameref
-  local -n m=$2 u=$3 o=$4 r=$5 rot=$6
+  local -n m=$2 u=$3 o=$4 r=$5 rot=$6 ul=$7 uiv=$8
   while true; do
     local m_disp; m_disp=$(_tui_preview_value "$m" "(not set)")
     local u_disp; u_disp=$(_tui_preview_value "$u" "(not set)")
+    local ul_disp; ul_disp=$(_tui_preview_value "$ul" "(single URL)")
+    local uiv_disp; uiv_disp="${uiv:-0}s (0=off)"
     local o_disp; o_disp=$(_tui_preview_value "$o" "(auto)")
     local r_disp; r_disp=$(_tui_preview_value "$r" "(compositor default)")
     local rot_disp; rot_disp=$(_tui_preview_value "$rot" "(compositor default)")
     local choice
-    choice=$(_wt_menu "Instance $id" "Edit instance-$id settings. Pick a field to change, or Back to return." 17 72 7 \
+    choice=$(_wt_menu "Instance $id" "Edit instance-$id settings. Pick a field to change, or Back to return." 19 74 9 \
       "mode"       "$m_disp" \
       "url"        "$u_disp" \
+      "playlist"   "$ul_disp" \
+      "rotate"     "$uiv_disp" \
       "output"     "$o_disp" \
       "resolution" "$r_disp" \
       "rotation"   "$rot_disp" \
@@ -5095,6 +5839,12 @@ _tui_edit_instance() {
       url)
         local v; v=$(_wt_input "Instance $id — URL" "URL for chrome, or stream path for VLC:" "$u") || continue
         u="$v"; TUI_DIRTY="yes" ;;
+      playlist)
+        local v; v=$(_wt_input "Instance $id — URL playlist (URL_LIST)" "Pipe-delimited URLs to rotate via CDP (blank = use single URL above):" "$ul") || continue
+        ul="$v"; TUI_DIRTY="yes" ;;
+      rotate)
+        local v; v=$(_wt_input "Instance $id — playlist interval" "Seconds between slide rotations (0 = disabled):" "${uiv:-0}") || continue
+        uiv="$v"; TUI_DIRTY="yes" ;;
       output)
         local v; v=$(_tui_output_picker "Instance $id — output" "$o") || continue
         o="$v"; TUI_DIRTY="yes" ;;
@@ -5128,6 +5878,7 @@ _tui_edit_instance2() {
       toggle)
         if [ -n "$TUI_MODE2" ]; then
           TUI_MODE2=""; TUI_URL2=""; TUI_OUTPUT2=""; TUI_RES2=""; TUI_ROT2=""
+          TUI_URL_LIST_2=""; TUI_URL_ROTATE_INTERVAL_2="0"
         else
           TUI_MODE2="chrome"
           [ -z "$TUI_URL2" ] && TUI_URL2="$TUI_URL"
@@ -5138,7 +5889,7 @@ _tui_edit_instance2() {
           whiptail --title "Instance 2" --msgbox "Enable instance 2 first." 10 50
           continue
         fi
-        _tui_edit_instance 2 TUI_MODE2 TUI_URL2 TUI_OUTPUT2 TUI_RES2 TUI_ROT2 ;;
+        _tui_edit_instance 2 TUI_MODE2 TUI_URL2 TUI_OUTPUT2 TUI_RES2 TUI_ROT2 TUI_URL_LIST_2 TUI_URL_ROTATE_INTERVAL_2 ;;
       help)
         whiptail --title "Instance 2" --scrolltext --msgbox \
 "Dual-display is tested end-to-end on both Wayland (labwc) and X11
@@ -5259,12 +6010,13 @@ _tui_edit_timing() {
     else
       blank_disp="disabled"
     fi
-    choice=$(_wt_menu "Timing, limits & schedules" "Watchdog cadence, memory guard, schedules, and desktop user." 23 76 14 \
+    choice=$(_wt_menu "Timing, limits & schedules" "Watchdog cadence, memory guard, schedules, and desktop user." 24 78 15 \
       "guiuser"     "Desktop user (GUI_USER): $(_tui_preview_value "$TUI_GUI_USER" auto-detect)" \
       "health"      "Health-check interval: ${TUI_HEALTH_INTERVAL}s" \
+      "acceptauth"  "Accept HTTP 401/403 as reachable: ${TUI_HEALTH_ACCEPT_AUTH}" \
       "screen"      "Screen-freeze check delay: ${TUI_SCREEN_DELAY}s" \
-      "stall"       "Screen-stall retries (chrome): ${TUI_STALL_RETRIES}" \
-      "vlcstall"    "Screen-stall retries (vlc):    ${TUI_VLC_STALL_RETRIES}" \
+      "stall"       "Screen-stall retries (chrome, 0=off): ${TUI_STALL_RETRIES}" \
+      "vlcstall"    "Screen-stall retries (vlc, 0=off):    ${TUI_VLC_STALL_RETRIES}" \
       "fail"        "HTTP health-fail retries: ${TUI_HEALTH_RETRIES}" \
       "maxmem"      "Per-instance memory cap (MiB, 0=off): ${TUI_MAX_MEM_MB}" \
       "recycle"     "Daily recycle time (HH:MM, blank=off): $(_tui_preview_value "$TUI_RESTART_SCHEDULE" off)" \
@@ -5275,11 +6027,12 @@ _tui_edit_timing() {
       "wayland"     "Wayland/labwc ready timeout: ${TUI_WAYLAND_WAIT}s" \
       "back"        "Return to the main menu") || return 0
     case "$choice" in
-      guiuser)  v=$(_wt_input "Desktop user (GUI_USER)" "Username running the desktop session (blank = auto-detect):" "$TUI_GUI_USER") || continue; TUI_GUI_USER="$v"; TUI_DIRTY="yes" ;;
-      health)   v=$(_wt_input "Health interval (seconds)" "Seconds between watchdog ticks:" "$TUI_HEALTH_INTERVAL") || continue; TUI_HEALTH_INTERVAL="$v"; TUI_DIRTY="yes" ;;
-      screen)   v=$(_wt_input "Screen delay (seconds)" "Grace period before freeze detection kicks in:" "$TUI_SCREEN_DELAY") || continue; TUI_SCREEN_DELAY="$v"; TUI_DIRTY="yes" ;;
-      stall)    v=$(_wt_input "Chrome stall retries" "Identical-frame hashes before restarting chrome:" "$TUI_STALL_RETRIES") || continue; TUI_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
-      vlcstall) v=$(_wt_input "VLC stall retries" "Identical-frame hashes before restarting VLC:" "$TUI_VLC_STALL_RETRIES") || continue; TUI_VLC_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
+      guiuser)    v=$(_wt_input "Desktop user (GUI_USER)" "Username running the desktop session (blank = auto-detect):" "$TUI_GUI_USER") || continue; TUI_GUI_USER="$v"; TUI_DIRTY="yes" ;;
+      health)     v=$(_wt_input "Health interval (seconds)" "Seconds between watchdog ticks:" "$TUI_HEALTH_INTERVAL") || continue; TUI_HEALTH_INTERVAL="$v"; TUI_DIRTY="yes" ;;
+      acceptauth) TUI_HEALTH_ACCEPT_AUTH=$(_tui_bool_toggle "$TUI_HEALTH_ACCEPT_AUTH"); TUI_DIRTY="yes" ;;
+      screen)     v=$(_wt_input "Screen delay (seconds)" "Grace period before freeze detection kicks in:" "$TUI_SCREEN_DELAY") || continue; TUI_SCREEN_DELAY="$v"; TUI_DIRTY="yes" ;;
+      stall)      v=$(_wt_input "Chrome stall retries" "Identical-frame hashes before restarting chrome (0 = disable for static signage):" "$TUI_STALL_RETRIES") || continue; TUI_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
+      vlcstall)   v=$(_wt_input "VLC stall retries" "Identical-frame hashes before restarting VLC (0 = disable):" "$TUI_VLC_STALL_RETRIES") || continue; TUI_VLC_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
       fail)     v=$(_wt_input "Health retries" "Failed HTTP probes before restarting:" "$TUI_HEALTH_RETRIES") || continue; TUI_HEALTH_RETRIES="$v"; TUI_DIRTY="yes" ;;
       maxmem)   v=$(_wt_input "Per-instance memory cap (MiB)" "Restart an instance if its process tree RSS exceeds this many MiB (0 = disabled):" "$TUI_MAX_MEM_MB") || continue; TUI_MAX_MEM_MB="$v"; TUI_DIRTY="yes" ;;
       recycle)  v=$(_wt_input "Scheduled daily recycle" "24-hour local time HH:MM to recycle instances cleanly once per day (blank = disabled):" "$TUI_RESTART_SCHEDULE") || continue; TUI_RESTART_SCHEDULE="$v"; TUI_DIRTY="yes" ;;
@@ -5344,11 +6097,15 @@ _tui_write_all() {
   local cf=$CONFIG_FILE
   set_or_append_conf_value MODE                        "$TUI_MODE"                 "$cf"
   set_or_append_conf_value URL                         "$TUI_URL"                  "$cf"
+  set_or_append_conf_value URL_LIST                    "$TUI_URL_LIST"             "$cf"
+  set_or_append_conf_value URL_ROTATE_INTERVAL         "$TUI_URL_ROTATE_INTERVAL"  "$cf"
   set_or_append_conf_value OUTPUT                      "$TUI_OUTPUT"               "$cf"
   set_or_append_conf_value FORCE_RESOLUTION            "$TUI_RES"                  "$cf"
   set_or_append_conf_value FORCE_ROTATION              "$TUI_ROT"                  "$cf"
   set_or_append_conf_value MODE2                       "$TUI_MODE2"                "$cf"
   set_or_append_conf_value URL2                        "$TUI_URL2"                 "$cf"
+  set_or_append_conf_value URL_LIST_2                  "$TUI_URL_LIST_2"           "$cf"
+  set_or_append_conf_value URL_ROTATE_INTERVAL_2       "$TUI_URL_ROTATE_INTERVAL_2" "$cf"
   set_or_append_conf_value OUTPUT2                     "$TUI_OUTPUT2"              "$cf"
   set_or_append_conf_value FORCE_RESOLUTION_2          "$TUI_RES2"                 "$cf"
   set_or_append_conf_value FORCE_ROTATION_2            "$TUI_ROT2"                 "$cf"
@@ -5372,11 +6129,17 @@ _tui_write_all() {
   set_or_append_conf_value STALL_RETRIES               "$TUI_STALL_RETRIES"        "$cf"
   set_or_append_conf_value VLC_STALL_RETRIES           "$TUI_VLC_STALL_RETRIES"    "$cf"
   set_or_append_conf_value HEALTH_RETRIES              "$TUI_HEALTH_RETRIES"       "$cf"
+  set_or_append_conf_value HEALTH_ACCEPT_AUTH_REQUIRED "$TUI_HEALTH_ACCEPT_AUTH"   "$cf"
   set_or_append_conf_value INSTANCE_MAX_MEM_MB         "$TUI_MAX_MEM_MB"           "$cf"
   set_or_append_conf_value RESTART_SCHEDULE            "$TUI_RESTART_SCHEDULE"     "$cf"
   set_or_append_conf_value DISPLAY_OFF_AT              "$TUI_DISPLAY_OFF_AT"       "$cf"
   set_or_append_conf_value DISPLAY_ON_AT               "$TUI_DISPLAY_ON_AT"        "$cf"
   set_or_append_conf_value SERVICE_MEMORY_MAX          "$TUI_SERVICE_MEMORY_MAX"   "$cf"
+  set_or_append_conf_value REMOTE_CONFIG_URL           "$TUI_REMOTE_CONFIG_URL"    "$cf"
+  set_or_append_conf_value REMOTE_CONFIG_INTERVAL      "$TUI_REMOTE_CONFIG_INTERVAL" "$cf"
+  set_or_append_conf_value REMOTE_CONFIG_AUTH_FILE     "$TUI_REMOTE_CONFIG_AUTH_FILE" "$cf"
+  set_or_append_conf_value REMOTE_CONFIG_SHA256        "$TUI_REMOTE_CONFIG_SHA256" "$cf"
+  set_or_append_conf_value REMOTE_CONFIG_ALLOW_INSECURE_HTTP "$TUI_REMOTE_CONFIG_ALLOW_HTTP" "$cf"
   set_or_append_conf_value MIN_UPTIME_BEFORE_START     "$TUI_MIN_UPTIME"           "$cf"
   set_or_append_conf_value GUI_SESSION_WAIT_TIMEOUT    "$TUI_SESSION_WAIT"         "$cf"
   set_or_append_conf_value WAYLAND_READY_TIMEOUT       "$TUI_WAYLAND_WAIT"         "$cf"
@@ -5485,7 +6248,8 @@ _tui_service_menu() {
         local out
         if _tui_service_installed; then
           # systemctl status exits 3 when stopped — capture without tripping set -e/pipefail.
-          out=$(systemctl status kiosk-monitor.service --no-pager --lines=0 2>&1 || true)
+          out=$(systemctl status kiosk-monitor.service --no-pager --lines=0 2>&1 \
+            | sed -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g' || true)
           out=$(printf '%s\n' "$out" | head -12)
         else
           out="kiosk-monitor.service is not installed.
@@ -5529,7 +6293,8 @@ Proceed?" || continue
         fi ;;
       logs)
         local logs
-        logs=$(journalctl -u kiosk-monitor.service --no-pager -n 40 2>&1 || echo "journalctl unavailable")
+        logs=$(journalctl -u kiosk-monitor.service --no-pager -n 40 2>&1 \
+          | sed -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g' || echo "journalctl unavailable")
         read -r bh bw < <(_wt_fit_box_dims 24 100)
         whiptail --title "Last 40 log lines" --scrolltext --msgbox "$logs" "$bh" "$bw" || true ;;
       back) return 0 ;;
@@ -5767,29 +6532,255 @@ _tui_doctor() {
   whiptail --title "$box_title" --scrolltext --msgbox "$out" "$bh" "$bw" || true
 }
 
-_tui_main_menu() {
-  local inst1_label inst2_label frig_label adv_label svc_label
+_tui_edit_remote_config() {
   while true; do
-    inst1_label="$TUI_MODE @ $(_tui_preview_value "$TUI_OUTPUT" auto) → $(_tui_preview_value "$TUI_URL" not-set)"
+    local choice v
+    choice=$(_wt_menu "Remote config sync" \
+      "Pull-based allowlisted remote config overlay (HTTPS-only by default)." 17 78 7 \
+      "url"      "Remote URL: $(_tui_preview_value "$TUI_REMOTE_CONFIG_URL" disabled)" \
+      "interval" "Poll interval (s, 0=boot/SIGHUP, >=60): ${TUI_REMOTE_CONFIG_INTERVAL}" \
+      "authfile" "Auth header file (0600): $(_tui_preview_value "$TUI_REMOTE_CONFIG_AUTH_FILE" none)" \
+      "sha256"   "Pinned SHA256 (optional): $(_tui_preview_value "$TUI_REMOTE_CONFIG_SHA256" none)" \
+      "http"     "Allow insecure HTTP: ${TUI_REMOTE_CONFIG_ALLOW_HTTP}" \
+      "back"     "Return to the main menu") || return 0
+    case "$choice" in
+      url)      v=$(_wt_input "Remote config URL" "HTTPS URL to flat KEY=VALUE or JSON config (supports {hostname} token; blank = disabled):" "$TUI_REMOTE_CONFIG_URL") || continue; TUI_REMOTE_CONFIG_URL="$v"; TUI_DIRTY="yes" ;;
+      interval) v=$(_wt_input "Remote poll interval" "Seconds between conditional polls (0 = boot/SIGHUP only, minimum 60):" "$TUI_REMOTE_CONFIG_INTERVAL") || continue; TUI_REMOTE_CONFIG_INTERVAL="$v"; TUI_DIRTY="yes" ;;
+      authfile) v=$(_wt_input "Remote auth header file" "Path to 0600 file containing HTTP header lines (e.g. Authorization: Bearer ...):" "$TUI_REMOTE_CONFIG_AUTH_FILE") || continue; TUI_REMOTE_CONFIG_AUTH_FILE="$v"; TUI_DIRTY="yes" ;;
+      sha256)   v=$(_wt_input "Remote config SHA256" "Optional 64-hex pinned SHA256 digest (blank = disabled):" "$TUI_REMOTE_CONFIG_SHA256") || continue; TUI_REMOTE_CONFIG_SHA256="$v"; TUI_DIRTY="yes" ;;
+      http)     TUI_REMOTE_CONFIG_ALLOW_HTTP=$(_tui_bool_toggle "$TUI_REMOTE_CONFIG_ALLOW_HTTP"); TUI_DIRTY="yes" ;;
+      back)     return 0 ;;
+    esac
+  done
+}
+
+_tui_presets_menu() {
+  local choice
+  choice=$(_wt_menu "Quick-Start Presets" \
+    "Select a preset to populate Instance 1 with recommended defaults (you can customize afterwards)." 22 82 11 \
+    "frigate"    "1. Frigate NVR (Birdseye / Camera Group)" \
+    "ha"         "2. Home Assistant Wall Dashboard" \
+    "unifi"      "3. UniFi Protect (Live View or RTSP Viewport)" \
+    "go2rtc"     "4. go2rtc Multi-Camera Grid / RTSP" \
+    "mediamtx"   "5. MediaMTX WebRTC / RTSP" \
+    "blueiris"   "6. Blue Iris UI3 (ui3.htm?group=...&maximize=1&timeout=0)" \
+    "viseron"    "7. Viseron / Scrypted NVR" \
+    "noc"        "8. Grafana / Uptime Kuma NOC TV" \
+    "signage"    "9. Rotating Signage Playlist (URL_LIST + STALL_RETRIES=0)" \
+    "fleet"      "10. Remote-Managed Fleet Kiosk (REMOTE_CONFIG_URL)" \
+    "back"       "Return to the main menu") || return 0
+
+  local base host grp sub cams url_in iv_in key_in
+  case "$choice" in
+    frigate)
+      base=$(_wt_input "Frigate NVR preset" "Frigate base URL (e.g. http://frigate.local:5000 or https://frigate.local:8971):" "http://frigate.local:5000") || return 0
+      base="${base%/}"
+      sub=$(_wt_menu "Frigate view" "Choose default Frigate view:" 12 68 2 \
+        "birdseye" "Dedicated Birdseye (/#birdseye)" \
+        "group"    "Camera Group (/?group=<Name>)") || return 0
+      if [ "$sub" = "group" ]; then
+        grp=$(_wt_input "Frigate camera group" "Camera group name:" "Entrance") || return 0
+        TUI_URL="${base}/?group=${grp}"
+      else
+        TUI_URL="${base}/#birdseye"
+      fi
+      TUI_MODE="chrome"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+      TUI_CHROME_VIA_JSMPEG="auto"
+      TUI_FRIGATE_AUTOFILL=""; TUI_FRIGATE_DARK=""; TUI_FRIGATE_THEME=""
+      case "$base" in https://*:8971*) TUI_IGNORE_TLS="true" ;; esac
+      TUI_HEALTH_ACCEPT_AUTH="true"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Frigate NVR preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  CHROME_VIA_JSMPEG=auto" 11 74 || true
+      ;;
+    ha)
+      url_in=$(_wt_input "Home Assistant preset" "Home Assistant dashboard URL:" "http://homeassistant.local:8123/lovelace/0?kiosk") || return 0
+      TUI_MODE="chrome"; TUI_URL="$url_in"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+      TUI_STALL_RETRIES="0"; TUI_HEALTH_ACCEPT_AUTH="true"
+      TUI_MAX_MEM_MB="1024"; TUI_RESTART_SCHEDULE="04:00"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Home Assistant preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  STALL_RETRIES=0, INSTANCE_MAX_MEM_MB=1024, RESTART_SCHEDULE=04:00" 12 76 || true
+      ;;
+    unifi)
+      sub=$(_wt_menu "UniFi Protect preset" "Choose display mode:" 12 72 2 \
+        "liveview" "Chromium Live View (https://<host>/protect/liveview)" \
+        "rtsp"     "VLC RTSP Viewport (plain rtsp://<host>:7447/<token>)") || return 0
+      if [ "$sub" = "liveview" ]; then
+        host=$(_wt_input "UniFi Protect host" "UniFi Protect console host or URL (e.g. https://192.168.1.1):" "https://unifi.local") || return 0
+        host="${host%/}"
+        case "$host" in http://*|https://*) ;; *) host="https://${host}" ;; esac
+        TUI_MODE="chrome"; TUI_URL="${host}/protect/liveview"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+        TUI_IGNORE_TLS="true"; TUI_HEALTH_ACCEPT_AUTH="true"
+        TUI_MAX_MEM_MB="1024"; TUI_RESTART_SCHEDULE="04:00"
+        TUI_DIRTY="yes"
+      else
+        url_in=$(_wt_input "UniFi Protect RTSP URL" "Paste Protect RTSPS/RTSP URL (or leave blank to enter host + API key for discovery):" "") || return 0
+        if [ -z "$url_in" ]; then
+          host=$(_wt_input "UniFi Protect host" "UniFi Protect console URL (e.g. https://192.168.1.1):" "https://unifi.local") || return 0
+          key_in=$(_wt_password "UniFi Protect API Key" "Integration API key (from Protect Settings -> Control Plane -> Integrations):" "") || return 0
+          if [ -n "$host" ] && [ -n "$key_in" ]; then
+            local disc_out=""
+            set +e
+            disc_out=$(discover_frigate_streams "$host" --api-key "$key_in" --insecure 2>&1)
+            set -e
+            local bh bw; read -r bh bw < <(_wt_fit_box_dims 22 100)
+            whiptail --title "UniFi Protect discovery" --scrolltext --msgbox "$disc_out" "$bh" "$bw" || true
+            url_in=$(printf '%s\n' "$disc_out" | awk '/^  rtsp:\/\//{print $1; exit}')
+          fi
+        fi
+        [ -n "$url_in" ] || return 0
+        # Normalize Protect UI copy-paste rtsps://host:7441/token?enableSrtp -> rtsp://host:7447/token
+        url_in=$(printf '%s' "$url_in" | sed -E 's|^[Rr][Tt][Ss][Pp][Ss]://([^/:?#]+):7441/([^?#]+).*|rtsp://\1:7447/\2|')
+        TUI_MODE="vlc"; TUI_URL="$url_in"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+        TUI_VLC_LOOP="true"; TUI_VLC_STALL_RETRIES="20"
+        TUI_DIRTY="yes"
+      fi
+      whiptail --title "Preset applied" --msgbox "UniFi Protect preset applied:\n  MODE=$TUI_MODE\n  URL=$(_redact_url_credentials "$TUI_URL")" 11 76 || true
+      ;;
+    go2rtc)
+      base=$(_wt_input "go2rtc preset" "go2rtc web URL (e.g. http://go2rtc.local:1984):" "http://go2rtc.local:1984") || return 0
+      base="${base%/}"
+      cams=$(_wt_input "go2rtc streams" "Comma-separated stream names (e.g. front_door,back_yard,driveway,garage):" "front_door,back_yard") || return 0
+      sub=$(_wt_menu "go2rtc mode" "Choose player mode:" 12 72 2 \
+        "grid" "Chromium multi-camera WebRTC/MSE grid (stream.html)" \
+        "rtsp" "VLC hardware RTSP single stream (rtsp://<host>:8554/<stream>)") || return 0
+      if [ "$sub" = "grid" ]; then
+        local qs="" c n=0 width="50%"
+        local IFS=','
+        local -a cam_arr=()
+        read -r -a cam_arr <<< "$cams"
+        for c in "${cam_arr[@]}"; do
+          c="${c#"${c%%[![:space:]]*}"}"; c="${c%"${c##*[![:space:]]}"}"
+          [ -n "$c" ] || continue
+          qs+="${qs:+&}src=${c}"
+          n=$((n + 1))
+        done
+        [ "$n" -gt 4 ] && width="33%"
+        TUI_MODE="chrome"
+        if [ "$n" -gt 1 ]; then
+          TUI_URL="${base}/stream.html?${qs}&mode=webrtc,mse&width=${width}"
+        else
+          TUI_URL="${base}/stream.html?${qs}&mode=webrtc,mse"
+        fi
+        TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+        TUI_HEALTH_ACCEPT_AUTH="true"
+      else
+        local first_cam="${cams%%,*}"
+        first_cam="${first_cam#"${first_cam%%[![:space:]]*}"}"; first_cam="${first_cam%"${first_cam##*[![:space:]]}"}"
+        local g_host="${base#*://}"; g_host="${g_host%%[:/?#]*}"
+        TUI_MODE="vlc"; TUI_URL="rtsp://${g_host}:8554/${first_cam}"
+        TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"; TUI_VLC_LOOP="true"
+      fi
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "go2rtc preset applied:\n  MODE=$TUI_MODE\n  URL=$TUI_URL" 11 78 || true
+      ;;
+    mediamtx)
+      host=$(_wt_input "MediaMTX host" "MediaMTX hostname or IP:" "mediamtx.local") || return 0
+      local mpath
+      mpath=$(_wt_input "MediaMTX path" "Stream path name (e.g. cam1):" "cam1") || return 0
+      sub=$(_wt_menu "MediaMTX mode" "Choose player mode:" 12 72 2 \
+        "webrtc" "Chromium built-in WebRTC player (:8889)" \
+        "rtsp"   "VLC hardware RTSP player (:8554)") || return 0
+      if [ "$sub" = "webrtc" ]; then
+        TUI_MODE="chrome"; TUI_URL="http://${host}:8889/${mpath}?controls=false&muted=true&autoplay=true"
+      else
+        TUI_MODE="vlc"; TUI_URL="rtsp://${host}:8554/${mpath}"; TUI_VLC_LOOP="true"
+      fi
+      TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"; TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "MediaMTX preset applied:\n  MODE=$TUI_MODE\n  URL=$TUI_URL" 11 78 || true
+      ;;
+    blueiris)
+      base=$(_wt_input "Blue Iris UI3 preset" "Blue Iris web server base URL (e.g. http://blueiris.local:81):" "http://blueiris.local:81") || return 0
+      base="${base%/}"
+      grp=$(_wt_input "Blue Iris camera group" "UI3 group name (e.g. AllCameras or Index):" "AllCameras") || return 0
+      TUI_MODE="chrome"; TUI_URL="${base}/ui3.htm?group=${grp}&maximize=1&timeout=0"
+      TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+      TUI_HEALTH_ACCEPT_AUTH="true"; TUI_MAX_MEM_MB="1024"; TUI_RESTART_SCHEDULE="04:00"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Blue Iris UI3 preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  HEALTH_ACCEPT_AUTH_REQUIRED=true, INSTANCE_MAX_MEM_MB=1024" 12 78 || true
+      ;;
+    viseron)
+      sub=$(_wt_menu "Viseron / Scrypted preset" "Choose NVR platform:" 13 74 3 \
+        "viseron"       "Viseron Live View (http://<host>:8888/live)" \
+        "scrypted-web"  "Scrypted NVR Web UI (https://<host>:10443/)" \
+        "scrypted-rtsp" "Scrypted Rebroadcast RTSP (MODE=vlc)") || return 0
+      case "$sub" in
+        viseron)
+          base=$(_wt_input "Viseron base URL" "Viseron web URL:" "http://viseron.local:8888") || return 0
+          TUI_MODE="chrome"; TUI_URL="${base%/}/live"; TUI_HEALTH_ACCEPT_AUTH="true" ;;
+        scrypted-web)
+          base=$(_wt_input "Scrypted base URL" "Scrypted HTTPS URL:" "https://scrypted.local:10443") || return 0
+          TUI_MODE="chrome"; TUI_URL="${base%/}/"; TUI_IGNORE_TLS="true"; TUI_HEALTH_ACCEPT_AUTH="true" ;;
+        scrypted-rtsp)
+          url_in=$(_wt_input "Scrypted Rebroadcast RTSP" "RTSP stream URL from Scrypted Rebroadcast plugin:" "rtsp://scrypted.local:8554/front_door") || return 0
+          TUI_MODE="vlc"; TUI_URL="$url_in"; TUI_VLC_LOOP="true" ;;
+      esac
+      TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"; TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Preset applied:\n  MODE=$TUI_MODE\n  URL=$(_redact_url_credentials "$TUI_URL")" 11 76 || true
+      ;;
+    noc)
+      url_in=$(_wt_input "Grafana / Uptime Kuma preset" "Dashboard or status page URL (add ?kiosk for Grafana):" "https://grafana.local/d/noc?kiosk") || return 0
+      TUI_MODE="chrome"; TUI_URL="$url_in"; TUI_URL_LIST=""; TUI_URL_ROTATE_INTERVAL="0"
+      TUI_STALL_RETRIES="0"; TUI_HEALTH_ACCEPT_AUTH="true"
+      TUI_MAX_MEM_MB="1024"; TUI_RESTART_SCHEDULE="04:00"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "NOC TV preset applied:\n  MODE=chrome\n  URL=$TUI_URL\n  STALL_RETRIES=0, HEALTH_ACCEPT_AUTH_REQUIRED=true, INSTANCE_MAX_MEM_MB=1024" 12 78 || true
+      ;;
+    signage)
+      url_in=$(_wt_input "Rotating Signage Playlist" "Pipe-delimited URLs (URL_LIST):" "https://board.local/slide1|https://board.local/slide2") || return 0
+      iv_in=$(_wt_input "Rotation interval" "Seconds per slide (URL_ROTATE_INTERVAL):" "30") || return 0
+      TUI_MODE="chrome"
+      TUI_URL_LIST="$url_in"
+      TUI_URL="${url_in%%|*}"
+      TUI_URL_ROTATE_INTERVAL="${iv_in:-30}"
+      TUI_STALL_RETRIES="0"
+      TUI_HEALTH_ACCEPT_AUTH="true"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Rotating Signage preset applied:\n  MODE=chrome\n  URL_LIST=$TUI_URL_LIST\n  URL_ROTATE_INTERVAL=${TUI_URL_ROTATE_INTERVAL}s\n  STALL_RETRIES=0" 12 78 || true
+      ;;
+    fleet)
+      url_in=$(_wt_input "Remote-Managed Fleet Kiosk" "HTTPS URL for remote config (supports {hostname} token):" "https://config.example.com/kiosks/{hostname}.conf") || return 0
+      iv_in=$(_wt_input "Sync interval" "Poll interval in seconds (0 = boot/SIGHUP only, >=60):" "300") || return 0
+      key_in=$(_wt_input "Auth header file (optional)" "Path to 0600 file with Authorization header (blank = public):" "") || return 0
+      TUI_REMOTE_CONFIG_URL="$url_in"
+      TUI_REMOTE_CONFIG_INTERVAL="${iv_in:-300}"
+      TUI_REMOTE_CONFIG_AUTH_FILE="$key_in"
+      TUI_REMOTE_CONFIG_ALLOW_HTTP="false"
+      TUI_DIRTY="yes"
+      whiptail --title "Preset applied" --msgbox "Fleet remote-config preset applied:\n  REMOTE_CONFIG_URL=$TUI_REMOTE_CONFIG_URL\n  REMOTE_CONFIG_INTERVAL=${TUI_REMOTE_CONFIG_INTERVAL}s" 11 78 || true
+      ;;
+    back) return 0 ;;
+  esac
+}
+
+_tui_main_menu() {
+  local inst1_label inst2_label frig_label adv_label svc_label rem_label
+  while true; do
+    inst1_label="$TUI_MODE @ $(_tui_preview_value "$TUI_OUTPUT" auto) → $(_tui_preview_value "$(_redact_url_credentials "$TUI_URL")" not-set)"
+    if [ -n "$TUI_URL_LIST" ] && [ "${TUI_URL_ROTATE_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
+      inst1_label+=" [playlist ${TUI_URL_ROTATE_INTERVAL}s]"
+    fi
     if [ -n "$TUI_MODE2" ]; then
-      inst2_label="$TUI_MODE2 @ $(_tui_preview_value "$TUI_OUTPUT2" auto) → $(_tui_preview_value "$TUI_URL2" not-set)"
+      inst2_label="$TUI_MODE2 @ $(_tui_preview_value "$TUI_OUTPUT2" auto) → $(_tui_preview_value "$(_redact_url_credentials "$TUI_URL2")" not-set)"
     else
       inst2_label="disabled"
     fi
     frig_label="dark=$(_tui_preview_value "$TUI_FRIGATE_DARK" auto), theme=$(_tui_preview_value "$TUI_FRIGATE_THEME" auto), autofill=$TUI_FRIGATE_AUTOFILL, jsmpeg=$TUI_CHROME_VIA_JSMPEG"
     adv_label="interval=${TUI_HEALTH_INTERVAL}s, stall=${TUI_STALL_RETRIES}/${TUI_VLC_STALL_RETRIES}"
+    rem_label=$(_tui_preview_value "$(_redact_url_credentials "$TUI_REMOTE_CONFIG_URL")" disabled)
     svc_label=$(_tui_service_state_label)
 
     local dirty_marker=""
     [ "$TUI_DIRTY" = "yes" ] && dirty_marker=" *"
     local choice
     choice=$(_wt_menu "kiosk-monitor ${SCRIPT_VERSION}${dirty_marker}" \
-      "Main menu — pick an area to edit, or save and apply." 24 78 14 \
+      "Main menu — pick an area to edit, or save and apply." 25 80 16 \
+      "presets"    "Quick-Start Presets (NVR / Dashboard / Signage / Fleet)" \
       "instance1"  "Instance 1:  $inst1_label" \
       "instance2"  "Instance 2:  $inst2_label" \
       "frigate"    "Frigate helper:  $frig_label" \
       "timing"     "Timing & restart thresholds:  $adv_label" \
       "profile"    "Profile / logging / VLC options" \
+      "remote"     "Remote config sync:  $rem_label" \
       "service"    "Service:  $svc_label" \
       "discover"   "Discover Frigate / go2rtc RTSP streams" \
       "doctor"     "Run read-only diagnostic checks (--doctor)" \
@@ -5799,11 +6790,13 @@ _tui_main_menu() {
       "save"       "Save changes and exit" \
       "quit"       "Discard changes and exit") || return 0
     case "$choice" in
-      instance1) _tui_edit_instance 1 TUI_MODE TUI_URL TUI_OUTPUT TUI_RES TUI_ROT ;;
+      presets)   _tui_presets_menu ;;
+      instance1) _tui_edit_instance 1 TUI_MODE TUI_URL TUI_OUTPUT TUI_RES TUI_ROT TUI_URL_LIST TUI_URL_ROTATE_INTERVAL ;;
       instance2) _tui_edit_instance2 ;;
       frigate)   _tui_edit_frigate ;;
       timing)    _tui_edit_timing ;;
       profile)   _tui_edit_profile_logs ;;
+      remote)    _tui_edit_remote_config ;;
       service)   _tui_service_menu ;;
       discover)  _tui_discover_streams ;;
       doctor)    _tui_doctor ;;
@@ -5889,6 +6882,12 @@ status_self() {
       fi
     fi
     local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
+    local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url
+    safe_u1=$(_redact_url_credentials "${URL:-}")
+    safe_u2=$(_redact_url_credentials "${URL2:-}")
+    safe_ul1=$(_redact_url_list "${URL_LIST:-}")
+    safe_ul2=$(_redact_url_list "${URL_LIST_2:-}")
+    safe_rc_url=$(_redact_url_credentials "${REMOTE_CONFIG_URL:-}")
     KM_VERSION="$SCRIPT_VERSION" \
     KM_CONFIG="$CONFIG_FILE" \
     KM_GUI_USER="${GUI_USER:-}" \
@@ -5898,9 +6897,12 @@ status_self() {
     KM_SVC_ACTIVE="$svc_active" \
     KM_STATE_FILE="$sf" \
     KM_HEALTH_INTERVAL="${HEALTH_INTERVAL:-30}" \
-    KM_MODE="${MODE:-}" KM_URL="${URL:-}" KM_OUTPUT="${OUTPUT:-}" \
+    KM_HEALTH_ACCEPT_AUTH="${HEALTH_ACCEPT_AUTH_REQUIRED:-true}" \
+    KM_MODE="${MODE:-}" KM_URL="$safe_u1" KM_URL_LIST="$safe_ul1" \
+    KM_ROTATE_INTERVAL="${URL_ROTATE_INTERVAL:-0}" KM_OUTPUT="${OUTPUT:-}" \
     KM_RES="${FORCE_RESOLUTION:-}" KM_ROT="${FORCE_ROTATION:-}" \
-    KM_MODE2="${MODE2:-}" KM_URL2="${URL2:-}" KM_OUTPUT2="${OUTPUT2:-}" \
+    KM_MODE2="${MODE2:-}" KM_URL2="$safe_u2" KM_URL_LIST_2="$safe_ul2" \
+    KM_ROTATE_INTERVAL_2="${URL_ROTATE_INTERVAL_2:-0}" KM_OUTPUT2="${OUTPUT2:-}" \
     KM_RES2="${FORCE_RESOLUTION_2:-}" KM_ROT2="${FORCE_ROTATION_2:-}" \
     KM_FRIGATE_DARK="${FRIGATE_DARK_MODE:-}" \
     KM_FRIGATE_THEME="${FRIGATE_THEME:-}" \
@@ -5916,6 +6918,9 @@ status_self() {
     KM_DISPLAY_OFF_AT="${DISPLAY_OFF_AT:-}" \
     KM_DISPLAY_ON_AT="${DISPLAY_ON_AT:-}" \
     KM_SERVICE_MEMORY_MAX="${SERVICE_MEMORY_MAX:-}" \
+    KM_REMOTE_URL="$safe_rc_url" \
+    KM_REMOTE_INTERVAL="${REMOTE_CONFIG_INTERVAL:-300}" \
+    KM_REMOTE_INSECURE_HTTP="${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" \
     python3 - <<'PY'
 import json, os, time
 
@@ -5944,17 +6949,24 @@ def _int_or_zero(val):
 
 instances = []
 specs = [
-    (1, e.get("KM_MODE", ""), e.get("KM_URL", ""), e.get("KM_OUTPUT", ""), e.get("KM_RES", ""), e.get("KM_ROT", "")),
+    (1, e.get("KM_MODE", ""), e.get("KM_URL", ""), e.get("KM_URL_LIST", ""),
+     _int_or_zero(e.get("KM_ROTATE_INTERVAL", "0")),
+     e.get("KM_OUTPUT", ""), e.get("KM_RES", ""), e.get("KM_ROT", "")),
 ]
-if e.get("KM_MODE2"):
+mode2 = e.get("KM_MODE2", "") or state.get("STATE_2_MODE", "")
+if mode2:
     specs.append(
-        (2, e.get("KM_MODE2", ""), e.get("KM_URL2", ""), e.get("KM_OUTPUT2", ""), e.get("KM_RES2", ""), e.get("KM_ROT2", ""))
+        (2, mode2, e.get("KM_URL2", "") or state.get("STATE_2_ACTIVE_URL", ""), e.get("KM_URL_LIST_2", ""),
+         _int_or_zero(e.get("KM_ROTATE_INTERVAL_2", "0")),
+         e.get("KM_OUTPUT2", "") or state.get("STATE_2_TARGET", ""), e.get("KM_RES2", ""), e.get("KM_ROT2", ""))
     )
 
-for idx, mode, url, out, res, rot in specs:
+for idx, mode, url, url_list, rot_iv, out, res, rot in specs:
     pfx = f"STATE_{idx}_"
     rt = None
     if state:
+        pl_idx = _int_or_zero(state.get(pfx + "PLAYLIST_INDEX", "1")) or 1
+        pl_tot = _int_or_zero(state.get(pfx + "PLAYLIST_TOTAL", "1")) or 1
         rt = {
             "verdict": state.get(pfx + "VERDICT", "unknown"),
             "window": state.get(pfx + "WINDOW", "unknown"),
@@ -5963,17 +6975,25 @@ for idx, mode, url, out, res, rot in specs:
             "health_fails": _int_or_zero(state.get(pfx + "HEALTH_FAILS", "0")),
             "stall_count": _int_or_zero(state.get(pfx + "STALL", "0")),
             "rss_mb": _int_or_zero(state.get(pfx + "RSS_MB", "0")),
+            "active_url": state.get(pfx + "ACTIVE_URL", "") or url or None,
+            "playlist_index": pl_idx,
+            "playlist_total": pl_tot,
         }
+    pl_items = [u.strip() for u in url_list.split("|") if u.strip()] if url_list else []
     instances.append({
         "id": idx,
         "mode": mode,
         "url": url,
+        "url_list": pl_items or None,
+        "url_rotate_interval": rot_iv,
         "output": out or None,
         "force_resolution": res or None,
         "force_rotation": rot or None,
         "runtime": rt,
     })
 
+rc_url = e.get("KM_REMOTE_URL", "") or state.get("STATE_REMOTE_URL", "")
+rc_last_sync = _int_or_zero(state.get("STATE_REMOTE_LAST_SYNC", "0"))
 out_obj = {
     "version": e.get("KM_VERSION", ""),
     "config_file": e.get("KM_CONFIG", ""),
@@ -5998,11 +7018,21 @@ out_obj = {
         "instance_max_mem_mb": _int_or_zero(e.get("KM_MAX_MEM_MB", "0")),
         "service_memory_max": e.get("KM_SERVICE_MEMORY_MAX", "") or None,
         "chrome_scale": e.get("KM_CHROME_SCALE", "") or None,
+        "health_accept_auth_required": e.get("KM_HEALTH_ACCEPT_AUTH", "true") == "true",
     },
     "schedules": {
         "restart_schedule": e.get("KM_RESTART_SCHEDULE", "") or None,
         "display_off_at": e.get("KM_DISPLAY_OFF_AT", "") or None,
         "display_on_at": e.get("KM_DISPLAY_ON_AT", "") or None,
+    },
+    "remote_config": {
+        "enabled": bool(rc_url),
+        "url": rc_url or None,
+        "interval": _int_or_zero(e.get("KM_REMOTE_INTERVAL", "300")),
+        "allow_insecure_http": e.get("KM_REMOTE_INSECURE_HTTP") == "true",
+        "status": state.get("STATE_REMOTE_STATUS", "configured" if rc_url else "disabled"),
+        "source": state.get("STATE_REMOTE_SOURCE", "local"),
+        "last_sync": rc_last_sync or None,
     },
     "runtime_snapshot": {
         "path": sf,
@@ -6017,24 +7047,42 @@ PY
     return 0
   fi
 
+  local safe_u1 safe_u2 safe_ul1 safe_ul2 safe_rc_url
+  safe_u1=$(_redact_url_credentials "${URL:-}")
+  safe_u2=$(_redact_url_credentials "${URL2:-}")
+  safe_ul1=$(_redact_url_list "${URL_LIST:-}")
+  safe_ul2=$(_redact_url_list "${URL_LIST_2:-}")
+  safe_rc_url=$(_redact_url_credentials "${REMOTE_CONFIG_URL:-}")
   printf 'kiosk-monitor version: %s\n' "$SCRIPT_VERSION"
   printf 'Config file:           %s\n' "$CONFIG_FILE"
   printf 'Desktop user (config): %s\n' "${GUI_USER:-auto-detect}"
   printf '\nInstance 1:\n'
   printf '  mode        : %s\n' "${MODE:-unset}"
-  printf '  url         : %s\n' "${URL:-unset}"
+  printf '  url         : %s\n' "${safe_u1:-unset}"
+  if [ -n "$safe_ul1" ]; then
+    printf '  playlist    : %s (rotate every %ss)\n' "$safe_ul1" "${URL_ROTATE_INTERVAL:-0}"
+  fi
   printf '  output      : %s\n' "${OUTPUT:-(auto)}"
   printf '  resolution  : %s\n' "${FORCE_RESOLUTION:-(compositor)}"
   printf '  rotation    : %s\n' "${FORCE_ROTATION:-(compositor)}"
   if [ -n "${MODE2:-}" ]; then
     printf '\nInstance 2:\n'
     printf '  mode        : %s\n' "$MODE2"
-    printf '  url         : %s\n' "${URL2:-unset}"
+    printf '  url         : %s\n' "${safe_u2:-unset}"
+    if [ -n "$safe_ul2" ]; then
+      printf '  playlist    : %s (rotate every %ss)\n' "$safe_ul2" "${URL_ROTATE_INTERVAL_2:-0}"
+    fi
     printf '  output      : %s\n' "${OUTPUT2:-(auto)}"
     printf '  resolution  : %s\n' "${FORCE_RESOLUTION_2:-(compositor)}"
     printf '  rotation    : %s\n' "${FORCE_ROTATION_2:-(compositor)}"
   else
     printf '\nInstance 2: disabled\n'
+  fi
+  if [ -n "$safe_rc_url" ]; then
+    printf '\nRemote config sync:\n'
+    printf '  url         : %s\n' "$safe_rc_url"
+    printf '  interval    : %ss (0 = boot/SIGHUP only)\n' "${REMOTE_CONFIG_INTERVAL:-300}"
+    printf '  http policy : %s\n' "$([ "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" = "true" ] && echo "http+https allowed" || echo "https-only")"
   fi
   if [ "$MODE" = "chrome" ] || { [ -n "${MODE2:-}" ] && [ "${MODE2:-}" = "chrome" ]; }; then
     printf '\nFrigate helper:\n'
@@ -6073,7 +7121,8 @@ PY
   status_runtime_health
   echo
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl status kiosk-monitor.service --no-pager 2>/dev/null || true
+    systemctl status kiosk-monitor.service --no-pager 2>/dev/null \
+      | sed -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g' || true
   fi
 }
 
@@ -6098,6 +7147,7 @@ status_runtime_health() {
     return 0
   fi
   local st_time st_ids now age id verdict window target actual fails stall rss mode marker rss_note
+  local active_u pl_idx pl_tot slide_note rc_st rc_src rc_ts
   st_time=$(_state_get "STATE_TIME" "$sf")
   st_ids=$(_state_get "STATE_IDS" "$sf")
   [[ "$st_time" =~ ^[0-9]+$ ]] || st_time=0
@@ -6108,6 +7158,12 @@ status_runtime_health() {
   else
     printf '  snapshot age: %ss\n' "$age"
   fi
+  rc_st=$(_state_get "STATE_REMOTE_STATUS" "$sf")
+  rc_src=$(_state_get "STATE_REMOTE_SOURCE" "$sf")
+  rc_ts=$(_state_get "STATE_REMOTE_LAST_SYNC" "$sf")
+  if [ -n "$rc_st" ] && [ "$rc_st" != "disabled" ]; then
+    printf '  remote config: status=%s, source=%s, last_sync=%s\n' "$rc_st" "${rc_src:-local}" "${rc_ts:-0}"
+  fi
   for id in $st_ids; do
     mode=$(_state_get "STATE_${id}_MODE" "$sf")
     verdict=$(_state_get "STATE_${id}_VERDICT" "$sf")
@@ -6117,13 +7173,20 @@ status_runtime_health() {
     fails=$(_state_get "STATE_${id}_HEALTH_FAILS" "$sf")
     stall=$(_state_get "STATE_${id}_STALL" "$sf")
     rss=$(_state_get "STATE_${id}_RSS_MB" "$sf")
+    active_u=$(_state_get "STATE_${id}_ACTIVE_URL" "$sf")
+    pl_idx=$(_state_get "STATE_${id}_PLAYLIST_INDEX" "$sf")
+    pl_tot=$(_state_get "STATE_${id}_PLAYLIST_TOTAL" "$sf")
     rss_note=""
     [[ "$rss" =~ ^[0-9]+$ ]] && [ "$rss" -gt 0 ] && rss_note=", rss ${rss}MiB"
+    slide_note=""
+    if [[ "$pl_tot" =~ ^[0-9]+$ ]] && [ "$pl_tot" -gt 1 ]; then
+      slide_note=", slide ${pl_idx:-1}/${pl_tot}${active_u:+ (${active_u})}"
+    fi
     marker='ok'
     [ "${verdict:-healthy}" != "healthy" ] && [ "${verdict:-}" != "display-off" ] && marker='!!'
-    printf '  [%s] Instance %s (%s @ %s): %s — window %s on %s, health-fails %s, stall %s%s\n' \
+    printf '  [%s] Instance %s (%s @ %s): %s — window %s on %s, health-fails %s, stall %s%s%s\n' \
       "$marker" "$id" "${mode:-?}" "${target:-auto}" "${verdict:-unknown}" \
-      "${window:-unknown}" "${actual:-unknown}" "${fails:-0}" "${stall:-0}" "$rss_note"
+      "${window:-unknown}" "${actual:-unknown}" "${fails:-0}" "${stall:-0}" "$rss_note" "$slide_note"
   done
   return 0
 }
@@ -6136,38 +7199,86 @@ _doctor_check_config_file() {
   fi
 }
 
-# discover_frigate_streams: take a Frigate web URL or a go2rtc HTTP API
-# URL and print the RTSP stream URLs the operator can paste into
-# kiosk-monitor.conf. Probes the URL in two ways:
-#
-#   1. <url>/api/config — Frigate's config endpoint. Yields the
-#      `go2rtc.streams` block (stream names) and `go2rtc.rtsp.listen`
-#      (RTSP port). This is the preferred probe because every Frigate
-#      install exposes its config at the same URL as the web UI.
-#   2. <url>/api/streams — go2rtc's own streams endpoint. Tried as a
-#      fallback when Frigate's config didn't respond — for users
-#      pointing the discoverer at a standalone go2rtc instance rather
-#      than at Frigate.
-#
-# Exit codes:
-#   0 = at least one stream discovered + printed
-#   1 = endpoint unreachable, no streams configured, or parse error
-#   2 = usage error (no URL provided)
-#
-# Surfaced by issue #1 reporter on v6.10.3: the doctor's VLC+HTTP guard
-# was telling them to "point at the go2rtc RTSP stream — e.g.
-# rtsp://<frigate>:8554/birdseye", but discovering the actual stream
-# names and port required curl+jq archaeology. This function turns
-# the doctor warning into a copy-pasteable answer.
+_curl_cfg_escape() {
+  local s=${1:-}
+  s=${s//$'\r'/}
+  s=${s//$'\n'/}
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '%s' "$s"
+}
+
+_DISCOVER_HTTP_BODY=""
+_DISCOVER_HTTP_CODE=""
+_DISCOVER_CURL_RC=0
+
+# _discover_http_get: HTTP GET for multi-NVR stream discovery. Sends Basic Auth
+# and X-API-KEY strictly via `curl -K -` stdin so secrets never appear in ps argv.
+_discover_http_get() {
+  local full_url=$1 timeout=${2:-5} insecure=${3:-false}
+  local user=${4:-} pass=${5:-} api_key=${6:-}
+  _DISCOVER_HTTP_BODY=""
+  _DISCOVER_HTTP_CODE=""
+  _DISCOVER_CURL_RC=0
+  if declare -F _url_is_safe_arg >/dev/null 2>&1 && ! _url_is_safe_arg "$full_url"; then
+    return 1
+  fi
+  local -a cflags=( -fsS --connect-timeout 3 --max-time "$timeout" )
+  local -a pflags=( -sS --connect-timeout 3 --max-time "$timeout" )
+  # Never follow redirects when sending a custom API key header (curl forwards
+  # non-Authorization custom headers like X-API-KEY across third-party redirects).
+  if [ -z "$api_key" ]; then
+    cflags+=( -L )
+    pflags+=( -L )
+  fi
+  if [ "$insecure" = "true" ]; then
+    cflags+=( -k )
+    pflags+=( -k )
+  fi
+  local cfg_stdin=""
+  if [ -n "$api_key" ]; then
+    cfg_stdin+="header = \"X-API-KEY: $(_curl_cfg_escape "$api_key")\""$'\n'
+    cfg_stdin+="header = \"Accept: application/json\""$'\n'
+  fi
+  if [ -n "$user" ] && [ -n "$pass" ]; then
+    cfg_stdin+="user = \"$(_curl_cfg_escape "$user"):$(_curl_cfg_escape "$pass")\""$'\n'
+  fi
+  local body="" rc=0
+  if [ -n "$cfg_stdin" ]; then
+    body=$(printf '%s' "$cfg_stdin" | curl "${cflags[@]}" -K - -- "$full_url" 2>/dev/null) || rc=$?
+  else
+    body=$(curl "${cflags[@]}" -- "$full_url" 2>/dev/null) || rc=$?
+  fi
+  if [ "$rc" -eq 0 ] && [ -n "$body" ]; then
+    _DISCOVER_HTTP_BODY="$body"
+    _DISCOVER_HTTP_CODE="200"
+    _DISCOVER_CURL_RC=0
+    return 0
+  fi
+  _DISCOVER_CURL_RC="$rc"
+  if [ "$rc" -eq 22 ]; then
+    local code=""
+    if [ -n "$cfg_stdin" ]; then
+      code=$(printf '%s' "$cfg_stdin" | curl "${pflags[@]}" -K - -o /dev/null -w "%{http_code}" -- "$full_url" 2>/dev/null || true)
+    else
+      code=$(curl "${pflags[@]}" -o /dev/null -w "%{http_code}" -- "$full_url" 2>/dev/null || true)
+    fi
+    [[ "$code" =~ ^[0-9]{3}$ ]] && _DISCOVER_HTTP_CODE="$code"
+  fi
+  return 1
+}
+
+_json_is_object() {
+  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, dict) else 1)' >/dev/null 2>&1
+}
+
+# discover_frigate_streams: unified multi-NVR stream/view discoverer.
+# Probes Frigate, standalone go2rtc, MediaMTX, Viseron, and UniFi Protect
+# Integration API (v5.3-v7.x) and prints copy-pasteable Chromium / VLC URLs.
 discover_frigate_streams() {
-  # Args:
-  #   URL                Frigate web URL OR standalone go2rtc URL
-  #   --rtsp-port N      override the advertised RTSP port (useful for Docker remaps)
-  #   --user USER        Frigate username for authenticated port 8971
-  #   --password PASS    Frigate password for authenticated port 8971
-  #   --insecure | -k    accept self-signed TLS certs (default on Frigate :8971)
   local url="" rtsp_port_override=""
   local opt_user="" opt_pass="" opt_insecure=""
+  local opt_api_key="" opt_api_key_file="" explicit_api_key="no"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --rtsp-port)
@@ -6200,6 +7311,30 @@ discover_frigate_streams() {
         opt_pass=${1#--password=}
         shift
         ;;
+      --api-key)
+        shift
+        [ "$#" -gt 0 ] || { printf 'Error: --api-key requires a value\n' >&2; return 2; }
+        opt_api_key=$1
+        explicit_api_key="yes"
+        shift
+        ;;
+      --api-key=*)
+        opt_api_key=${1#--api-key=}
+        explicit_api_key="yes"
+        shift
+        ;;
+      --api-key-file)
+        shift
+        [ "$#" -gt 0 ] || { printf 'Error: --api-key-file requires a path\n' >&2; return 2; }
+        opt_api_key_file=$1
+        explicit_api_key="yes"
+        shift
+        ;;
+      --api-key-file=*)
+        opt_api_key_file=${1#--api-key-file=}
+        explicit_api_key="yes"
+        shift
+        ;;
       --insecure|-k)
         opt_insecure="true"
         shift
@@ -6216,10 +7351,14 @@ discover_frigate_streams() {
     esac
   done
   if [ -z "$url" ]; then
-    printf 'usage: kiosk-monitor --discover-streams <url> [--rtsp-port N] [--user USER] [--password PASS] [--insecure]\n' >&2
+    printf 'usage: kiosk-monitor --discover-streams <url> [--rtsp-port N] [--user USER] [--password PASS] [--api-key KEY | --api-key-file PATH] [--insecure]\n' >&2
     printf 'examples:\n' >&2
     printf '  kiosk-monitor --discover-streams http://frigate.local:5000\n' >&2
     printf '  kiosk-monitor --discover-streams https://frigate.local:8971 --user viewer --password secret --insecure\n' >&2
+    printf '  kiosk-monitor --discover-streams http://go2rtc.local:1984\n' >&2
+    printf '  kiosk-monitor --discover-streams http://mediamtx.local:9997\n' >&2
+    printf '  kiosk-monitor --discover-streams http://viseron.local:8888\n' >&2
+    printf '  kiosk-monitor --discover-streams https://unifi.local --api-key-file /etc/kiosk-monitor/protect.key --insecure\n' >&2
     return 2
   fi
   if [ -n "$rtsp_port_override" ] && ! [[ "$rtsp_port_override" =~ ^[0-9]+$ ]]; then
@@ -6232,55 +7371,212 @@ discover_frigate_streams() {
   local eff_user="${opt_user:-${FRIGATE_USER:-}}"
   local eff_pass="${opt_pass:-${FRIGATE_PASSWORD:-}}"
   local eff_insecure="${opt_insecure:-${IGNORE_TLS_ERRORS:-false}}"
+  local eff_api_key="$opt_api_key"
+  if [ -z "$eff_api_key" ] && [ -n "$opt_api_key_file" ]; then
+    if [ ! -r "$opt_api_key_file" ]; then
+      printf 'Error: --api-key-file %s is not readable\n' "$opt_api_key_file" >&2
+      return 2
+    fi
+    eff_api_key=$(awk 'NF && $1 !~ /^#/ {print; exit}' "$opt_api_key_file" 2>/dev/null | tr -d '\r\n' || true)
+    eff_api_key="${eff_api_key#"${eff_api_key%%[![:space:]]*}"}"
+    eff_api_key="${eff_api_key%"${eff_api_key##*[![:space:]]}"}"
+    if [ -z "$eff_api_key" ]; then
+      printf 'Error: --api-key-file %s is empty\n' "$opt_api_key_file" >&2
+      return 2
+    fi
+  fi
+  if [ -z "$eff_api_key" ] && [ -n "${UNIFI_PROTECT_API_KEY:-}" ]; then
+    eff_api_key="$UNIFI_PROTECT_API_KEY"
+  fi
 
   # Strip path, query, and fragment so URLs like http://host:30059/#birdseye
   # (e.g. forwarded by --doctor) probe http://host:30059/api/... cleanly.
   url=$(printf '%s' "$url" | sed -E 's|^(https?://[^/?#]+).*|\1|')
   url=${url%/}
+  if ! _url_is_safe_arg "$url"; then
+    printf 'Error: invalid URL for --discover-streams\n' >&2
+    return 2
+  fi
+  local safe_url
+  safe_url=$(_redact_url_credentials "$url")
 
   local body="" kind="" cfg_body="" ver_body=""
-  local last_http="" last_rc=0
-  if _frigate_api_get "$url" "/api/go2rtc/streams" 5 "$eff_user" "$eff_pass" "$eff_insecure" \
-     && printf '%s' "$_FRIGATE_API_BODY" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' >/dev/null 2>&1; then
-    body="$_FRIGATE_API_BODY"
-    kind="frigate-proxy"
-  else
-    last_http="$_FRIGATE_API_HTTP_CODE"; last_rc="$_FRIGATE_API_CURL_RC"
-    if _frigate_api_get "$url" "/api/config" 5 "$eff_user" "$eff_pass" "$eff_insecure" \
-       && printf '%s' "$_FRIGATE_API_BODY" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' >/dev/null 2>&1; then
+  local last_http="" last_rc=0 protect_http="" saw_tls_err="no" saw_401="no"
+  local mediamtx_rc=0 mediamtx_http=""
+
+  # When the operator explicitly passed --api-key / --api-key-file, try
+  # UniFi Protect Integration API first before probing other NVR endpoints.
+  if [ "$explicit_api_key" = "yes" ] && [ -n "$eff_api_key" ]; then
+    if _discover_http_get "${url}/proxy/protect/integration/v1/cameras" 5 "$eff_insecure" "" "" "$eff_api_key" \
+       && printf '%s' "$_DISCOVER_HTTP_BODY" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, (list, dict)) else 1)' >/dev/null 2>&1; then
+      body="$_DISCOVER_HTTP_BODY"
+      kind="unifi-protect"
+    else
+      protect_http="$_DISCOVER_HTTP_CODE"
+      [ -n "$_DISCOVER_HTTP_CODE" ] && last_http="$_DISCOVER_HTTP_CODE"
+      [ "$_DISCOVER_CURL_RC" -ne 0 ] && last_rc="$_DISCOVER_CURL_RC"
+      [ "$_DISCOVER_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      [ "$_DISCOVER_HTTP_CODE" = "401" ] && saw_401="yes"
+    fi
+  fi
+
+  # 1. Frigate NVR (/api/go2rtc/streams -> /api/config)
+  if [ -z "$kind" ] && [ "$saw_tls_err" = "no" ]; then
+    if _frigate_api_get "$url" "/api/go2rtc/streams" 5 "$eff_user" "$eff_pass" "$eff_insecure" \
+       && printf '%s' "$_FRIGATE_API_BODY" | _json_is_object; then
       body="$_FRIGATE_API_BODY"
-      kind="frigate"
+      kind="frigate-proxy"
     else
       [ -n "$_FRIGATE_API_HTTP_CODE" ] && last_http="$_FRIGATE_API_HTTP_CODE"
       [ "$_FRIGATE_API_CURL_RC" -ne 0 ] && last_rc="$_FRIGATE_API_CURL_RC"
-      if _frigate_api_get "$url" "/api/streams" 5 "$eff_user" "$eff_pass" "$eff_insecure" \
-         && printf '%s' "$_FRIGATE_API_BODY" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' >/dev/null 2>&1; then
-        body="$_FRIGATE_API_BODY"
-        kind="go2rtc"
-      else
-        [ -n "$_FRIGATE_API_HTTP_CODE" ] && last_http="$_FRIGATE_API_HTTP_CODE"
-        [ "$_FRIGATE_API_CURL_RC" -ne 0 ] && last_rc="$_FRIGATE_API_CURL_RC"
-        printf 'Error: none of these probes returned JSON at %s:\n' "$url" >&2
-        printf '  - %s/api/go2rtc/streams  (Frigate-proxied go2rtc — usually richest)\n' "$url" >&2
-        printf '  - %s/api/config          (Frigate config)\n' "$url" >&2
-        printf '  - %s/api/streams         (standalone go2rtc)\n' "$url" >&2
-        if [ "$last_rc" -eq 60 ]; then
-          printf '       TLS certificate verification failed — retry with --insecure (-k) or set IGNORE_TLS_ERRORS=true.\n' >&2
-        elif [ "$last_http" = "401" ]; then
-          printf '       HTTP 401 Authentication required — pass --user USER --password PASS (or probe internal port 5000).\n' >&2
+      [ "$_FRIGATE_API_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      [ "$_FRIGATE_API_HTTP_CODE" = "401" ] && saw_401="yes"
+      if [ "$saw_tls_err" = "no" ]; then
+        if _frigate_api_get "$url" "/api/config" 5 "$eff_user" "$eff_pass" "$eff_insecure" \
+           && printf '%s' "$_FRIGATE_API_BODY" | _json_is_object; then
+          body="$_FRIGATE_API_BODY"
+          kind="frigate"
         else
-          printf '       Check the host, port, and that Frigate / go2rtc is running.\n' >&2
+          [ -n "$_FRIGATE_API_HTTP_CODE" ] && last_http="$_FRIGATE_API_HTTP_CODE"
+          [ "$_FRIGATE_API_CURL_RC" -ne 0 ] && last_rc="$_FRIGATE_API_CURL_RC"
+          [ "$_FRIGATE_API_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+          [ "$_FRIGATE_API_HTTP_CODE" = "401" ] && saw_401="yes"
         fi
-        return 1
       fi
     fi
   fi
 
-  local cfg_tmp=""
+  # 2. Standalone go2rtc (/api/streams + optional Basic Auth via curl -K -)
+  if [ -z "$kind" ] && [ "$saw_tls_err" = "no" ]; then
+    if _discover_http_get "${url}/api/streams" 5 "$eff_insecure" "$eff_user" "$eff_pass" "" \
+       && printf '%s' "$_DISCOVER_HTTP_BODY" | _json_is_object; then
+      body="$_DISCOVER_HTTP_BODY"
+      kind="go2rtc"
+    else
+      [ -n "$_DISCOVER_HTTP_CODE" ] && last_http="$_DISCOVER_HTTP_CODE"
+      [ "$_DISCOVER_CURL_RC" -ne 0 ] && last_rc="$_DISCOVER_CURL_RC"
+      [ "$_DISCOVER_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      [ "$_DISCOVER_HTTP_CODE" = "401" ] && saw_401="yes"
+    fi
+  fi
+
+  # 3. MediaMTX (/v3/paths/list + /v3/config/global/get)
+  if [ -z "$kind" ] && [ "$saw_tls_err" = "no" ]; then
+    if _discover_http_get "${url}/v3/paths/list" 5 "$eff_insecure" "$eff_user" "$eff_pass" "" \
+       && printf '%s' "$_DISCOVER_HTTP_BODY" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, dict) and isinstance(d.get("items"), list) else 1)' >/dev/null 2>&1; then
+      body="$_DISCOVER_HTTP_BODY"
+      kind="mediamtx"
+    else
+      mediamtx_rc="$_DISCOVER_CURL_RC"
+      mediamtx_http="$_DISCOVER_HTTP_CODE"
+      [ -n "$_DISCOVER_HTTP_CODE" ] && last_http="$_DISCOVER_HTTP_CODE"
+      [ "$_DISCOVER_CURL_RC" -ne 0 ] && last_rc="$_DISCOVER_CURL_RC"
+      [ "$_DISCOVER_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      [ "$_DISCOVER_HTTP_CODE" = "401" ] && saw_401="yes"
+    fi
+  fi
+
+  # 4. Viseron (/api/v1/cameras)
+  if [ -z "$kind" ] && [ "$saw_tls_err" = "no" ]; then
+    if _discover_http_get "${url}/api/v1/cameras" 5 "$eff_insecure" "$eff_user" "$eff_pass" "" \
+       && printf '%s' "$_DISCOVER_HTTP_BODY" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, dict) and all(isinstance(v, dict) for v in d.values()) else 1)' >/dev/null 2>&1; then
+      body="$_DISCOVER_HTTP_BODY"
+      kind="viseron"
+    else
+      [ -n "$_DISCOVER_HTTP_CODE" ] && last_http="$_DISCOVER_HTTP_CODE"
+      [ "$_DISCOVER_CURL_RC" -ne 0 ] && last_rc="$_DISCOVER_CURL_RC"
+      [ "$_DISCOVER_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      [ "$_DISCOVER_HTTP_CODE" = "401" ] && saw_401="yes"
+    fi
+  fi
+
+  # 5. UniFi Protect Integration API (/proxy/protect/integration/v1/cameras)
+  if [ -z "$kind" ] && [ "$saw_tls_err" = "no" ]; then
+    if [ -n "$eff_api_key" ] && [ "$explicit_api_key" != "yes" ]; then
+      if _discover_http_get "${url}/proxy/protect/integration/v1/cameras" 5 "$eff_insecure" "" "" "$eff_api_key" \
+         && printf '%s' "$_DISCOVER_HTTP_BODY" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, (list, dict)) else 1)' >/dev/null 2>&1; then
+        body="$_DISCOVER_HTTP_BODY"
+        kind="unifi-protect"
+      else
+        protect_http="$_DISCOVER_HTTP_CODE"
+        [ -n "$_DISCOVER_HTTP_CODE" ] && last_http="$_DISCOVER_HTTP_CODE"
+        [ "$_DISCOVER_CURL_RC" -ne 0 ] && last_rc="$_DISCOVER_CURL_RC"
+        [ "$_DISCOVER_CURL_RC" -eq 60 ] && saw_tls_err="yes"
+      fi
+    elif [ -z "$eff_api_key" ]; then
+      _discover_http_get "${url}/proxy/protect/integration/v1/cameras" 3 "$eff_insecure" "" "" "" || true
+      if [ "$_DISCOVER_HTTP_CODE" = "401" ] || [ "$_DISCOVER_HTTP_CODE" = "403" ]; then
+        protect_http="$_DISCOVER_HTTP_CODE"
+        last_http="$_DISCOVER_HTTP_CODE"
+      fi
+    fi
+  fi
+
+  if [ -z "$kind" ]; then
+    printf 'Error: none of these probes returned JSON at %s:\n' "$safe_url" >&2
+    printf '  - %s/api/go2rtc/streams                     (Frigate-proxied go2rtc — usually richest)\n' "$safe_url" >&2
+    printf '  - %s/api/config                             (Frigate config)\n' "$safe_url" >&2
+    printf '  - %s/api/streams                            (standalone go2rtc)\n' "$safe_url" >&2
+    printf '  - %s/v3/paths/list                          (MediaMTX API)\n' "$safe_url" >&2
+    printf '  - %s/api/v1/cameras                         (Viseron API)\n' "$safe_url" >&2
+    printf '  - %s/proxy/protect/integration/v1/cameras   (UniFi Protect Integration API)\n' "$safe_url" >&2
+    if [ "$saw_tls_err" = "yes" ] || [ "$last_rc" -eq 60 ]; then
+      printf '       TLS certificate verification failed — retry with --insecure (-k) or set IGNORE_TLS_ERRORS=true.\n' >&2
+    elif [ "$protect_http" = "401" ] || [ "$protect_http" = "403" ]; then
+      printf '       UniFi Protect API returned HTTP %s — pass --api-key KEY, --api-key-file PATH, or set UNIFI_PROTECT_API_KEY.\n' "$protect_http" >&2
+    elif [ "$saw_401" = "yes" ] || [ "$last_http" = "401" ]; then
+      printf '       HTTP 401 Authentication required — pass --user USER --password PASS (or probe internal port 5000).\n' >&2
+    else
+      printf '       Check the host, port, and that Frigate / go2rtc / MediaMTX / Viseron / UniFi Protect is running.\n' >&2
+    fi
+    case "$url" in
+      *:9997)
+        if [ "$mediamtx_rc" -ne 0 ] || [ "$mediamtx_http" = "404" ]; then
+          printf "       MediaMTX hint: the control API on :9997 is disabled by default — set 'api: yes' in mediamtx.yml and restart MediaMTX.\n" >&2
+        fi
+        ;;
+    esac
+    return 1
+  fi
+
+  local cfg_tmp="" extra_tmp=""
   if [ "$kind" = "frigate-proxy" ]; then
     if _frigate_api_get "$url" "/api/config" 5 "$eff_user" "$eff_pass" "$eff_insecure"; then
       cfg_body="$_FRIGATE_API_BODY"
     fi
+  elif [ "$kind" = "go2rtc" ]; then
+    if _discover_http_get "${url}/api/config" 5 "$eff_insecure" "$eff_user" "$eff_pass" ""; then
+      cfg_body="$_DISCOVER_HTTP_BODY"
+    fi
+  elif [ "$kind" = "mediamtx" ]; then
+    if _discover_http_get "${url}/v3/config/global/get" 5 "$eff_insecure" "$eff_user" "$eff_pass" ""; then
+      cfg_body="$_DISCOVER_HTTP_BODY"
+    fi
+  elif [ "$kind" = "unifi-protect" ]; then
+    # Fetch RTSPS stream aliases per camera via stdin curl config (-K -)
+    local cam_ids="" cid sbody
+    cam_ids=$(printf '%s' "$body" | python3 -c '
+import json, re, sys
+try:
+    data = json.loads(sys.stdin.read())
+    cams = data if isinstance(data, list) else (data.get("cameras") or data.get("data") or [])
+    for c in cams:
+        if isinstance(c, dict):
+            cid = str(c.get("id") or "")
+            if cid and re.fullmatch(r"[A-Za-z0-9._-]+", cid):
+                print(cid)
+except Exception:
+    pass
+' 2>/dev/null || true)
+    extra_tmp=$(mktemp)
+    chmod 0600 "$extra_tmp" 2>/dev/null || true
+    while IFS= read -r cid; do
+      [ -n "$cid" ] || continue
+      if _discover_http_get "${url}/proxy/protect/integration/v1/cameras/${cid}/rtsps-stream" 5 "$eff_insecure" "" "" "$eff_api_key"; then
+        sbody=$(printf '%s' "$_DISCOVER_HTTP_BODY" | tr -d '\r\n')
+        printf '%s\t%s\n' "$cid" "$sbody" >> "$extra_tmp"
+      fi
+    done <<< "$cam_ids"
   fi
   if [ "$kind" = "frigate" ] || [ "$kind" = "frigate-proxy" ]; then
     if _frigate_api_get "$url" "/api/version" 3 "$eff_user" "$eff_pass" "$eff_insecure"; then
@@ -6289,6 +7585,7 @@ discover_frigate_streams() {
   fi
   if [ -n "$cfg_body" ]; then
     cfg_tmp=$(mktemp)
+    chmod 0600 "$cfg_tmp" 2>/dev/null || true
     printf '%s' "$cfg_body" > "$cfg_tmp"
   fi
 
@@ -6296,17 +7593,19 @@ discover_frigate_streams() {
   KM_DISCOVER_URL=$url KM_DISCOVER_KIND=$kind \
   KM_DISCOVER_RTSP_OVERRIDE=$rtsp_port_override \
   KM_DISCOVER_CFG_FILE=$cfg_tmp \
+  KM_DISCOVER_EXTRA_FILE=$extra_tmp \
   KM_DISCOVER_VERSION=$ver_body \
   python3 -c "$(cat <<'PY'
-import json, os, sys
+import json, os, re, sys
 from urllib.parse import quote, urlparse
 
-url       = os.environ["KM_DISCOVER_URL"]
-kind      = os.environ["KM_DISCOVER_KIND"]
-override  = os.environ.get("KM_DISCOVER_RTSP_OVERRIDE", "") or ""
-cfg_file  = os.environ.get("KM_DISCOVER_CFG_FILE", "")
+url        = os.environ["KM_DISCOVER_URL"]
+kind       = os.environ["KM_DISCOVER_KIND"]
+override   = os.environ.get("KM_DISCOVER_RTSP_OVERRIDE", "") or ""
+cfg_file   = os.environ.get("KM_DISCOVER_CFG_FILE", "")
+extra_file = os.environ.get("KM_DISCOVER_EXTRA_FILE", "")
 frigate_ver = (os.environ.get("KM_DISCOVER_VERSION", "") or "").strip()
-cfg_body  = ""
+cfg_body   = ""
 if cfg_file:
     try:
         with open(cfg_file, "r", encoding="utf-8", errors="replace") as fh:
@@ -6319,6 +7618,180 @@ host      = parsed.hostname or url
 scheme    = parsed.scheme or "http"
 ws_scheme = "wss" if scheme == "https" else "ws"
 web_port  = parsed.port or (443 if scheme == "https" else 80)
+disp_host = host + (":" + str(parsed.port) if parsed.port else "")
+
+def parse_listen(listen_str):
+    if not listen_str:
+        return None
+    s = str(listen_str).strip().strip('"').strip("'")
+    if ":" in s:
+        cand = s.rsplit(":", 1)[1].split("/")[0]
+        if cand.isdigit():
+            return cand
+    return None
+
+def parse_go2rtc_yaml(text):
+    rtsp_listen = ""
+    api_base_path = ""
+    section = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0 and stripped.endswith(":"):
+            section = stripped[:-1].strip()
+            continue
+        if indent == 0 and ":" in stripped:
+            section = ""
+            continue
+        if ":" in stripped and section in ("rtsp", "api"):
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if section == "rtsp" and k == "listen":
+                rtsp_listen = v
+            elif section == "api" and k == "base_path":
+                api_base_path = v
+    return rtsp_listen, api_base_path
+
+if kind == "mediamtx":
+    data = json.loads(body)
+    items = data.get("items") or []
+    gcfg = {}
+    if cfg_body:
+        try:
+            gcfg = json.loads(cfg_body)
+            if not isinstance(gcfg, dict):
+                gcfg = {}
+        except Exception:
+            gcfg = {}
+    rtsp_port = override or parse_listen(gcfg.get("rtspAddress", ":8554")) or "8554"
+    webrtc_port = parse_listen(gcfg.get("webrtcAddress", ":8889")) or "8889"
+    hls_port = parse_listen(gcfg.get("hlsAddress", ":8888")) or "8888"
+    rtsp_scheme = "rtsps" if str(gcfg.get("rtspEncryption", "no")).lower() == "strict" else "rtsp"
+    webrtc_scheme = "https" if gcfg.get("webrtcEncryption") else "http"
+    hls_scheme = "https" if gcfg.get("hlsEncryption") else "http"
+    print("MediaMTX detected at " + disp_host + " (via /v3/paths/list)")
+    paths = []
+    for it in items:
+        if isinstance(it, dict) and it.get("name"):
+            paths.append((str(it["name"]), bool(it.get("ready"))))
+    if not paths:
+        print()
+        print("  no paths configured or published.")
+        sys.exit(1)
+    print()
+    print("WebRTC kiosk views (MODE=\"chrome\"):")
+    for name, _ in paths:
+        print(f"  {webrtc_scheme}://{host}:{webrtc_port}/{name}?controls=false&muted=true&autoplay=true")
+    print()
+    print("RTSP streams (MODE=\"vlc\"):")
+    for name, _ in paths:
+        print(f"  {rtsp_scheme}://{host}:{rtsp_port}/{name}")
+    print()
+    print("HLS fallback streams:")
+    for name, _ in paths:
+        print(f"  {hls_scheme}://{host}:{hls_port}/{name}/index.m3u8")
+    first = paths[0][0]
+    print()
+    print("Suggested kiosk-monitor.conf snippet (WebRTC via Chromium):")
+    print('  MODE="chrome"')
+    print(f'  URL="{webrtc_scheme}://{host}:{webrtc_port}/{first}?controls=false&muted=true&autoplay=true"')
+    print()
+    print("Suggested kiosk-monitor.conf snippet (RTSP via VLC):")
+    print('  MODE="vlc"')
+    print(f'  URL="{rtsp_scheme}://{host}:{rtsp_port}/{first}"')
+    sys.exit(0)
+
+if kind == "viseron":
+    data = json.loads(body)
+    cams = sorted(data.keys()) if isinstance(data, dict) else []
+    print("Viseron detected at " + disp_host + " (via /api/v1/cameras)")
+    print()
+    print("Viseron Live View (MODE=\"chrome\"):")
+    print("  " + url + "/live")
+    if cams:
+        print()
+        print("Discovered cameras:")
+        for cid in cams:
+            info = data.get(cid) if isinstance(data.get(cid), dict) else {}
+            cname = info.get("name") or cid
+            if cname != cid:
+                print(f"  - {cid} ({cname})")
+            else:
+                print(f"  - {cid}")
+    print()
+    print("Suggested kiosk-monitor.conf snippet:")
+    print('  MODE="chrome"')
+    print('  URL="' + url + '/live"')
+    sys.exit(0)
+
+if kind == "unifi-protect":
+    data = json.loads(body)
+    cams = data if isinstance(data, list) else (data.get("cameras") or data.get("data") or [])
+    stream_map = {}
+    if extra_file:
+        try:
+            with open(extra_file, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "\t" not in line:
+                        continue
+                    cid, raw_json = line.rstrip("\r\n").split("\t", 1)
+                    try:
+                        stream_map[cid] = json.loads(raw_json)
+                    except Exception:
+                        pass
+        except OSError:
+            pass
+    vlc_port = override or "7447"
+    print("UniFi Protect detected at " + disp_host + " (Integration API)")
+    print()
+    print("UniFi Protect Live View (MODE=\"chrome\"):")
+    print("  " + url + "/protect/liveview")
+    vlc_urls = []
+    rtsps_urls = []
+    for c in cams:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        cname = str(c.get("name") or cid or "camera")
+        sinfo = stream_map.get(cid)
+        if not isinstance(sinfo, dict):
+            continue
+        keys = [k for k in ("high", "medium", "low") if k in sinfo] + [k for k in sorted(sinfo.keys()) if k not in ("high", "medium", "low")]
+        for q in keys:
+            val = sinfo.get(q)
+            if not isinstance(val, str) or not val:
+                continue
+            rtsps_urls.append((cname, q, val))
+            m = re.match(r"^rtsps?://([^/:?#]+)(?::\d+)?/([^?#]+)", val, re.I)
+            if m:
+                shost = m.group(1)
+                token = m.group(2)
+                vlc_urls.append((cname, q, f"rtsp://{shost}:{vlc_port}/{token}"))
+    if vlc_urls:
+        print()
+        print("VLC-ready RTSP streams (MODE=\"vlc\", port " + vlc_port + ", no ?enableSrtp):")
+        for cname, q, vurl in vlc_urls:
+            print(f"  {vurl}")
+        print()
+        print("Raw RTSPS streams (from Protect API):")
+        for cname, q, rurl in rtsps_urls:
+            print(f"  # {cname} ({q}): {rurl}")
+        print()
+        print("NOTE: UniFi Protect RTSP URL tokens act as bearer credentials.")
+        print("      Treat kiosk-monitor.conf as sensitive (keep permissions 0640 or stricter).")
+        print()
+        print("Suggested kiosk-monitor.conf snippet:")
+        print('  MODE="vlc"')
+        print('  URL="' + vlc_urls[0][2] + '"')
+    else:
+        print()
+        print(f"Discovered {len(cams)} camera(s), but no RTSPS stream aliases are currently enabled.")
+        print("Enable RTSPS streams in UniFi Protect camera settings or use Live View with MODE=\"chrome\" + IGNORE_TLS_ERRORS=true.")
+    sys.exit(0)
 
 streams   = []
 rtsp_port = "8554"   # go2rtc default
@@ -6331,13 +7804,7 @@ birdseye_restream = False
 birdseye_heartbeat = None
 camera_groups = []
 cameras = []
-
-def parse_listen(listen_str):
-    if ":" in listen_str:
-        cand = listen_str.rsplit(":", 1)[1].split("/")[0]
-        if cand.isdigit():
-            return cand
-    return None
+go2rtc_base_path = ""
 
 def harvest_rtsp_meta(cfg):
     if not isinstance(cfg, dict):
@@ -6366,7 +7833,6 @@ def harvest_rtsp_meta(cfg):
     )
 
 ver_str = frigate_ver
-disp_host = host + (":" + str(parsed.port) if parsed.port else "")
 
 if kind == "frigate-proxy":
     data = json.loads(body)
@@ -6401,6 +7867,14 @@ elif kind == "frigate":
 else:  # go2rtc
     data = json.loads(body)
     streams = sorted(data.keys()) if isinstance(data, dict) else []
+    if cfg_body:
+        listen, base_path = parse_go2rtc_yaml(cfg_body)
+        p = parse_listen(listen)
+        if p:
+            rtsp_port = p
+            rtsp_port_source = "rtsp.listen in go2rtc /api/config"
+        if base_path:
+            go2rtc_base_path = "/" + base_path.strip("/")
     print("go2rtc detected at " + host + ":" + str(parsed.port or 1984))
 
 if override:
@@ -6428,6 +7902,19 @@ if not streams:
         print("  Add streams under go2rtc.streams in Frigate config.yml, or")
         print("  enable birdseye.restream: true if you want Birdseye exposed.")
     sys.exit(1)
+
+if kind == "go2rtc":
+    web_base = url + go2rtc_base_path
+    print()
+    print("go2rtc WebRTC/MSE views (MODE=\"chrome\"):")
+    for name in streams:
+        print("  " + web_base + "/stream.html?src=" + quote(name, safe="") + "&mode=webrtc,mse")
+    if len(streams) >= 2:
+        grid_w = "50%" if len(streams) <= 4 else ("33%" if len(streams) <= 9 else "25%")
+        src_qs = "&".join("src=" + quote(name, safe="") for name in streams)
+        print()
+        print("go2rtc multi-camera grid (MODE=\"chrome\"):")
+        print("  " + web_base + "/stream.html?" + src_qs + "&mode=webrtc,mse&width=" + grid_w)
 
 print()
 print("RTSP port: " + rtsp_port + "  [" + rtsp_port_source + "]")
@@ -6502,6 +7989,7 @@ if kind in ("frigate", "frigate-proxy") and birdseye_enabled:
 PY
 )" <<<"$body" || py_rc=$?
   [ -n "$cfg_tmp" ] && rm -f "$cfg_tmp"
+  [ -n "$extra_tmp" ] && rm -f "$extra_tmp"
   return "$py_rc"
 }
 
@@ -6512,7 +8000,7 @@ PY
 # doctor flow; validate_runtime_config itself stays synchronous so
 # startup doesn't hang on a slow Frigate.
 _doctor_discover_for_vlc_urls() {
-  local id mode url
+  local id mode url safe_url
   local -A seen=()
   for id in 1 2; do
     case "$id" in
@@ -6524,9 +8012,10 @@ _doctor_discover_for_vlc_urls() {
     _url_looks_like_media_for_vlc "$url" && continue
     [ -n "${seen[$url]:-}" ] && continue
     seen[$url]=1
-    printf '\nDiscovering go2rtc streams at %s …\n' "$url"
+    safe_url=$(_redact_url_credentials "$url")
+    printf '\nDiscovering streams at %s …\n' "$safe_url"
     if ! discover_frigate_streams "$url"; then
-      printf '  (could not auto-discover — open %s in a browser to confirm Frigate / go2rtc is reachable)\n' "$url"
+      printf '  (could not auto-discover — open %s in a browser to confirm the server is reachable)\n' "$safe_url"
     fi
   done
 }
@@ -6536,11 +8025,18 @@ _doctor_discover_for_vlc_urls() {
 # used to sit undetected with the desktop on screen, so the doctor calls
 # it an error, not a warning.
 _doctor_check_vlc_rtsp_streams() {
-  local id url
+  local id url safe_url lc_u
   for id in "${INSTANCES[@]}"; do
     [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || continue
     url="${INSTANCE_URL[$id]:-}"
     case "$url" in rtsp://*|rtsps://*) ;; *) continue ;; esac
+    safe_url=$(_redact_url_credentials "$url")
+    lc_u=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
+    case "$lc_u" in
+      rtsps://*:7441/*enablesrtp*)
+        doctor_warn "instance $id: UniFi Protect URL uses rtsps://...:7441/...?enableSrtp — VLC works reliably with plain rtsp://<host>:7447/<token> (switch scheme to rtsp://, port 7441 -> 7447, and drop '?enableSrtp')"
+        ;;
+    esac
     if ! vlc_rtsp_health_enabled; then
       if [ "${HEALTH_RTSP:-auto}" = "false" ]; then
         doctor_warn "instance $id: rtsp health probing disabled (HEALTH_RTSP=false)"
@@ -6550,9 +8046,9 @@ _doctor_check_vlc_rtsp_streams() {
       continue
     fi
     if probe_rtsp_url "$url"; then
-      doctor_ok "instance $id: rtsp stream answers ($url)"
+      doctor_ok "instance $id: rtsp stream answers ($safe_url)"
     else
-      doctor_error "instance $id: rtsp stream unreachable or delivers no video ($url) — the watchdog will report source-unreachable"
+      doctor_error "instance $id: rtsp stream unreachable or delivers no video ($safe_url) — the watchdog will report source-unreachable"
     fi
   done
 }
@@ -6806,37 +8302,68 @@ CHROME_VIA_JSMPEG_RESOLVED_REASON=""
 _resolve_chrome_via_jsmpeg_auto() {
   local cfg_mode="${CHROME_VIA_JSMPEG:-auto}"
   CHROME_VIA_JSMPEG_CONFIG="$cfg_mode"
-  local id mode url host_url restream=""
+  local id mode url u host_url restream="" mp
   local chrome_count=0
   for id in "${INSTANCES[@]}"; do
     [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] && chrome_count=$((chrome_count + 1))
   done
-  # Classify each Chrome instance as Frigate or non-Frigate so dual-chrome
-  # setups never inject the Frigate helper onto unrelated dashboards.
+  # Classify each Chrome instance (and scan all playlist slides) for Frigate
+  # origins so dual-chrome and mixed playlists scope Frigate CSS/JS strictly
+  # to verified Frigate origins only.
   for id in "${INSTANCES[@]}"; do
     mode="${INSTANCE_MODE[$id]:-}"
-    url="${INSTANCE_URL[$id]:-}"
     INSTANCE_JSMPEG[$id]="false"
     INSTANCE_JSMPEG_REASON[$id]=""
+    if declare -p INSTANCE_FRIGATE_MATCHES >/dev/null 2>&1; then
+      INSTANCE_FRIGATE_MATCHES[$id]=""
+    fi
     if [ "$mode" != "chrome" ]; then
       INSTANCE_IS_FRIGATE[$id]="no"
       continue
     fi
-    if is_frigate_url "$url" || [ -n "${FRIGATE_BIRDSEYE_MATCH_PATTERN:-}" ]; then
-      INSTANCE_IS_FRIGATE[$id]="yes"
-    elif [ "$chrome_count" -ge 2 ] || [ "${FRIGATE_HIDE_CHROME:-false}" = "true" ] \
-         || [ -n "${FRIGATE_USER:-}" ] || [ -n "${FRIGATE_DARK_MODE:-}" ] || [ -n "${FRIGATE_THEME:-}" ]; then
-      host_url=$(_frigate_extract_origin "$url" || true)
-      if [ -n "$host_url" ] && _frigate_api_get "$host_url" "/api/auth/first_time_login" 2 \
-         && [[ "$_FRIGATE_API_BODY" == *admin_first_time_login* ]]; then
-        INSTANCE_IS_FRIGATE[$id]="yes"
-      elif [ "$chrome_count" -ge 2 ]; then
-        INSTANCE_IS_FRIGATE[$id]="no"
-      else
-        INSTANCE_IS_FRIGATE[$id]="yes"
-      fi
+    local -a _urls=()
+    if declare -F _instance_playlist_urls >/dev/null 2>&1; then
+      mapfile -t _urls < <(_instance_playlist_urls "$id")
+    elif [ -n "${INSTANCE_URL[$id]:-}" ]; then
+      _urls=( "${INSTANCE_URL[$id]}" )
+    fi
+    local found_frigate="no" matches_acc=""
+    local -A _seen_m=()
+    if [ -n "${FRIGATE_BIRDSEYE_MATCH_PATTERN:-}" ]; then
+      found_frigate="yes"
+      matches_acc="$FRIGATE_BIRDSEYE_MATCH_PATTERN"
     else
-      INSTANCE_IS_FRIGATE[$id]="no"
+      for u in "${_urls[@]}"; do
+        [ -n "$u" ] || continue
+        local u_is_frig="no"
+        if is_frigate_url "$u"; then
+          u_is_frig="yes"
+        elif [ "$chrome_count" -ge 2 ] || [ "${#_urls[@]}" -ge 2 ] \
+             || [ "${FRIGATE_HIDE_CHROME:-false}" = "true" ] \
+             || [ -n "${FRIGATE_USER:-}" ] || [ -n "${FRIGATE_DARK_MODE:-}" ] || [ -n "${FRIGATE_THEME:-}" ]; then
+          host_url=$(_frigate_extract_origin "$u" || true)
+          if [ -n "$host_url" ]; then
+            if declare -F _frigate_verify_origin >/dev/null 2>&1; then
+              _frigate_verify_origin "$host_url" && u_is_frig="yes"
+            elif _frigate_api_get "$host_url" "/api/auth/first_time_login" 2 "" "" "${IGNORE_TLS_ERRORS:-false}" \
+                 && [[ "$_FRIGATE_API_BODY" == *admin_first_time_login* ]]; then
+              u_is_frig="yes"
+            fi
+          fi
+        fi
+        if [ "$u_is_frig" = "yes" ]; then
+          found_frigate="yes"
+          mp=$(derive_match_pattern "$u")
+          if [ -z "${_seen_m[$mp]:-}" ]; then
+            _seen_m[$mp]=1
+            matches_acc+="${matches_acc:+$'\n'}${mp}"
+          fi
+        fi
+      done
+    fi
+    INSTANCE_IS_FRIGATE[$id]="$found_frigate"
+    if declare -p INSTANCE_FRIGATE_MATCHES >/dev/null 2>&1; then
+      INSTANCE_FRIGATE_MATCHES[$id]="$matches_acc"
     fi
   done
 
@@ -6871,48 +8398,73 @@ _resolve_chrome_via_jsmpeg_auto() {
   esac
 
   local target_count=0 restream_true_count=0 restream_false_count=0 probe_fail_count=0
+  local -A _origin_restream=()
   for id in "${INSTANCES[@]}"; do
     mode="${INSTANCE_MODE[$id]:-}"
-    url="${INSTANCE_URL[$id]:-}"
     [ "$mode" = "chrome" ] || continue
-    is_frigate_birdseye_url "$url" || continue
-    target_count=$((target_count + 1))
-    host_url=$(_frigate_extract_origin "$url" || true)
-    if [ -z "$host_url" ]; then
-      log_instance "$id" "CHROME_VIA_JSMPEG=auto: could not parse Frigate host from URL"
+    local -a _urls=()
+    if declare -F _instance_playlist_urls >/dev/null 2>&1; then
+      mapfile -t _urls < <(_instance_playlist_urls "$id")
+    elif [ -n "${INSTANCE_URL[$id]:-}" ]; then
+      _urls=( "${INSTANCE_URL[$id]}" )
+    fi
+    local inst_targets=0 inst_true=0 inst_false=0 inst_fail=0
+    local -A _seen_o=()
+    for url in "${_urls[@]}"; do
+      is_frigate_birdseye_url "$url" || continue
+      host_url=$(_frigate_extract_origin "$url" || true)
+      if [ -z "$host_url" ]; then
+        inst_targets=$((inst_targets + 1))
+        inst_fail=$((inst_fail + 1))
+        log_instance "$id" "CHROME_VIA_JSMPEG=auto: could not parse Frigate host from URL"
+        continue
+      fi
+      [ -n "${_seen_o[$host_url]:-}" ] && continue
+      _seen_o[$host_url]=1
+      inst_targets=$((inst_targets + 1))
+      if [ -n "${_origin_restream[$host_url]:-}" ]; then
+        restream="${_origin_restream[$host_url]}"
+      elif _frigate_api_get "$host_url" "/api/config" 5; then
+        restream=$(printf '%s' "$_FRIGATE_API_BODY" | _frigate_parse_birdseye_restream)
+        _origin_restream[$host_url]="$restream"
+      else
+        log_instance "$id" "CHROME_VIA_JSMPEG=auto: /api/config probe failed for $host_url (rc=${_FRIGATE_API_CURL_RC}, http=${_FRIGATE_API_HTTP_CODE:-none})"
+        restream="failed"
+        _origin_restream[$host_url]="failed"
+      fi
+      case "$restream" in
+        true)
+          inst_true=$((inst_true + 1))
+          log_instance "$id" "CHROME_VIA_JSMPEG=auto: Frigate at $host_url has birdseye.restream:true — enabling JSMpeg shim"
+          ;;
+        false)
+          inst_false=$((inst_false + 1))
+          log_instance "$id" "CHROME_VIA_JSMPEG=auto: Frigate at $host_url has birdseye.restream:false (no freeze risk; shim not needed)"
+          ;;
+        failed)
+          inst_fail=$((inst_fail + 1))
+          ;;
+        *)
+          inst_fail=$((inst_fail + 1))
+          log_instance "$id" "CHROME_VIA_JSMPEG=auto: could not read birdseye.restream from $host_url/api/config"
+          ;;
+      esac
+    done
+    [ "$inst_targets" -gt 0 ] || continue
+    target_count=$((target_count + inst_targets))
+    restream_true_count=$((restream_true_count + inst_true))
+    restream_false_count=$((restream_false_count + inst_false))
+    probe_fail_count=$((probe_fail_count + inst_fail))
+    if [ "$inst_true" -gt 0 ]; then
+      INSTANCE_JSMPEG[$id]="true"
+      INSTANCE_JSMPEG_REASON[$id]="frigate-restream-true"
+    elif [ "$inst_false" -gt 0 ] && [ "$inst_fail" -eq 0 ]; then
+      INSTANCE_JSMPEG[$id]="false"
+      INSTANCE_JSMPEG_REASON[$id]="frigate-restream-false"
+    else
       INSTANCE_JSMPEG[$id]="false"
       INSTANCE_JSMPEG_REASON[$id]="frigate-probe-failed"
-      probe_fail_count=$((probe_fail_count + 1))
-      continue
     fi
-    if ! _frigate_api_get "$host_url" "/api/config" 5; then
-      log_instance "$id" "CHROME_VIA_JSMPEG=auto: /api/config probe failed for $host_url (rc=${_FRIGATE_API_CURL_RC}, http=${_FRIGATE_API_HTTP_CODE:-none})"
-      INSTANCE_JSMPEG[$id]="false"
-      INSTANCE_JSMPEG_REASON[$id]="frigate-probe-failed"
-      probe_fail_count=$((probe_fail_count + 1))
-      continue
-    fi
-    restream=$(printf '%s' "$_FRIGATE_API_BODY" | _frigate_parse_birdseye_restream)
-    case "$restream" in
-      true)
-        restream_true_count=$((restream_true_count + 1))
-        INSTANCE_JSMPEG[$id]="true"
-        INSTANCE_JSMPEG_REASON[$id]="frigate-restream-true"
-        log_instance "$id" "CHROME_VIA_JSMPEG=auto: Frigate at $host_url has birdseye.restream:true — enabling JSMpeg shim"
-        ;;
-      false)
-        restream_false_count=$((restream_false_count + 1))
-        INSTANCE_JSMPEG[$id]="false"
-        INSTANCE_JSMPEG_REASON[$id]="frigate-restream-false"
-        log_instance "$id" "CHROME_VIA_JSMPEG=auto: Frigate at $host_url has birdseye.restream:false (no freeze risk; shim not needed)"
-        ;;
-      *)
-        probe_fail_count=$((probe_fail_count + 1))
-        INSTANCE_JSMPEG[$id]="false"
-        INSTANCE_JSMPEG_REASON[$id]="frigate-probe-failed"
-        log_instance "$id" "CHROME_VIA_JSMPEG=auto: could not read birdseye.restream from $host_url/api/config"
-        ;;
-    esac
   done
   if [ "$target_count" -eq 0 ]; then
     CHROME_VIA_JSMPEG="false"
@@ -6942,6 +8494,9 @@ _maybe_reprobe_jsmpeg_on_reachable() {
   local id=$1
   [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || return 0
   local url="${INSTANCE_URL[$id]:-}"
+  if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+    url="${INSTANCE_ACTIVE_URL[$id]}"
+  fi
   is_frigate_birdseye_url "$url" || return 0
   [ "${INSTANCE_JSMPEG[$id]:-false}" = "true" ] && return 0
   [ "${CHROME_VIA_JSMPEG_CONFIG:-auto}" = "false" ] && return 0
@@ -6977,6 +8532,9 @@ _maybe_auto_flip_chrome_via_jsmpeg_on_freeze() {
   local id=$1
   local mode="${INSTANCE_MODE[$id]:-}"
   local url="${INSTANCE_URL[$id]:-}"
+  if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+    url="${INSTANCE_ACTIVE_URL[$id]}"
+  fi
   [ "$mode" = "chrome" ] || return 0
   is_frigate_birdseye_url "$url" || return 0
   local cur_jsmpeg="${INSTANCE_JSMPEG[$id]:-${CHROME_VIA_JSMPEG:-false}}"
@@ -7185,11 +8743,13 @@ _doctor_check_chrome_birdseye_strategy() {
   local id mode url is_birdseye_chrome="no"
   for id in "${INSTANCES[@]}"; do
     mode="${INSTANCE_MODE[$id]:-}"
-    url="${INSTANCE_URL[$id]:-}"
-    if [ "$mode" = "chrome" ] && is_frigate_birdseye_url "$url"; then
-      is_birdseye_chrome="yes"
-      break
-    fi
+    [ "$mode" = "chrome" ] || continue
+    while IFS= read -r url; do
+      if is_frigate_birdseye_url "$url"; then
+        is_birdseye_chrome="yes"
+        break 2
+      fi
+    done < <(_instance_playlist_urls "$id")
   done
   [ "$is_birdseye_chrome" = "yes" ] || return 0
   case "${CHROME_VIA_JSMPEG_RESOLVED_REASON:-}" in
@@ -7207,6 +8767,763 @@ _doctor_check_chrome_birdseye_strategy() {
       return 0 ;;
   esac
   doctor_warn "Chromium + Frigate Birdseye detected (extremeshok/kiosk-monitor#1). Chromium 147's MSE pipeline freezes a Birdseye stream after a few minutes whenever Frigate's birdseye.restream is true, on every hardware combo so far tested. Two viable fixes — pick the one that fits your workflow: (a) on Frigate, set 'birdseye.restream: false' — Frigate's WebUI then auto-selects its JSMpeg path which is freeze-free; trade-off is rtsp://<frigate>/birdseye disappears (per-camera RTSP unaffected); (b) on kiosk-monitor, set CHROME_VIA_JSMPEG=true (or pass --chrome-via-jsmpeg at install time) — Chromium's extension drops a MAIN-world shim that intercepts /api/config and forces Frigate to pick its native JSMpeg player; you can keep birdseye.restream: true so VLC/HomeKit can still pull rtsp://<frigate>/birdseye in parallel."
+}
+
+# ======================================================================
+# Safe pull-based remote config sync (zero source/eval, strict allowlist)
+# ======================================================================
+_expand_remote_config_url() {
+  local raw="${1:-${REMOTE_CONFIG_URL:-}}"
+  [ -n "$raw" ] || return 1
+  local allow_http
+  allow_http=$(printf '%s' "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" | tr '[:upper:]' '[:lower:]')
+  local eff="$raw"
+  if [[ "$eff" == *"{hostname}"* ]]; then
+    local host=""
+    host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")
+    host=$(printf '%s' "$host" | tr -cd 'A-Za-z0-9._-')
+    host="${host#-}"
+    if [ -z "$host" ] || ! [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo "remote-config: unable to sanitize hostname for {hostname} expansion" >&2
+      return 1
+    fi
+    eff="${eff//\{hostname\}/$host}"
+  fi
+  if ! _url_is_safe_arg "$eff"; then
+    echo "remote-config: URL contains unsafe characters or leading '-'" >&2
+    return 1
+  fi
+  case "$eff" in
+    https://*) ;;
+    http://*)
+      if [ "$allow_http" != "true" ]; then
+        echo "remote-config: rejecting plain http:// URL (HTTPS required unless REMOTE_CONFIG_ALLOW_INSECURE_HTTP=true)" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "remote-config: unsupported URL scheme (only https:// allowed by default)" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$eff"
+}
+
+# _parse_remote_config: strict Python 3 stdlib parser for remote config payloads
+# (flat KEY=VALUE literal subset OR flat JSON object). Enforces an explicit
+# allowlist ONLY, rejects shell metacharacters / disallowed URL schemes, and
+# emits sorted NUL-delimited key\0val\0 pairs to stdout.
+_parse_remote_config() {
+  local payload_file=$1
+  [ -r "$payload_file" ] || return 1
+  local base_m1="${LOCAL_BASE_MODE:-${MODE:-chrome}}"
+  local base_m2="${LOCAL_BASE_MODE2:-${MODE2:-}}"
+  KM_LOCAL_MODE="$base_m1" KM_LOCAL_MODE2="$base_m2" \
+  python3 - "$payload_file" <<'PY'
+import json, os, re, sys
+
+ALLOWLIST = {
+    "MODE", "URL", "OUTPUT", "FORCE_RESOLUTION", "FORCE_ROTATION",
+    "MODE2", "URL2", "OUTPUT2", "FORCE_RESOLUTION_2", "FORCE_ROTATION_2",
+    "URL_LIST", "URL_LIST_2", "URL_ROTATE_INTERVAL", "URL_ROTATE_INTERVAL_2",
+    "CHROME_SCALE", "CHROME_VIA_JSMPEG",
+    "FRIGATE_BIRDSEYE_AUTO_FILL", "FRIGATE_HIDE_CHROME",
+    "FRIGATE_BIRDSEYE_WIDTH", "FRIGATE_BIRDSEYE_HEIGHT", "FRIGATE_BIRDSEYE_MARGIN",
+    "FRIGATE_DARK_MODE", "FRIGATE_THEME",
+    "VLC_LOOP", "VLC_NO_AUDIO", "VLC_NETWORK_CACHING", "VLC_RTSP_HARDENING",
+    "VLC_CLOCK_JITTER", "VLC_CLOCK_SYNCHRO",
+    "HEALTH_INTERVAL", "HEALTH_ACCEPT_AUTH_REQUIRED",
+    "STALL_RETRIES", "VLC_STALL_RETRIES", "HEALTH_RETRIES", "SCREEN_DELAY",
+    "INSTANCE_MAX_MEM_MB", "RESTART_SCHEDULE", "DISPLAY_OFF_AT", "DISPLAY_ON_AT",
+}
+
+MAX_BYTES = 65536
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+SHELL_DANGER_RE = re.compile(r"\$\(|\$\{|`")
+UNQUOTED_META_RE = re.compile(r"[;|&><]")
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+OUTPUT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+RES_RE = re.compile(r"^[0-9]{2,5}x[0-9]{2,5}(@[0-9]+(\.[0-9]+)?)?$")
+HHMM_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+THEME_RE = re.compile(r"^[A-Za-z0-9 _-]{0,32}$")
+CHROME_URL_RE = re.compile(r"^https?://[^\s]+$", re.I)
+VLC_URL_RE = re.compile(r"^(rtsp|rtsps|rtmp|rtmps|http|https|udp)://[^\s]+$", re.I)
+
+VALID_ROTATIONS = {
+    "", "normal", "90", "180", "270",
+    "flipped", "flipped-90", "flipped-180", "flipped-270",
+}
+
+def fail(msg):
+    print(f"remote-config: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+with open(sys.argv[1], "rb") as fh:
+    raw_bytes = fh.read(MAX_BYTES + 1)
+
+if len(raw_bytes) > MAX_BYTES:
+    fail(f"payload exceeds maximum size of {MAX_BYTES} bytes")
+if b"\x00" in raw_bytes:
+    fail("payload contains NUL byte")
+
+try:
+    text = raw_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    fail("payload is not valid UTF-8")
+
+stripped_all = text.lstrip()
+raw_pairs = {}
+
+if stripped_all.startswith("{"):
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        fail(f"invalid JSON payload: {exc}")
+    if not isinstance(obj, dict):
+        fail("JSON payload must be a flat object")
+    for k, v in obj.items():
+        if not isinstance(k, str) or not KEY_RE.match(k):
+            fail(f"invalid key name {k!r}")
+        if v is None:
+            sv = ""
+        elif isinstance(v, bool):
+            sv = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            sv = str(v)
+        elif isinstance(v, str):
+            sv = v
+        else:
+            fail(f"nested or unsupported JSON value for key {k}")
+        if CTRL_RE.search(sv) or SHELL_DANGER_RE.search(sv):
+            fail(f"forbidden control character or shell expansion in key {k}")
+        raw_pairs[k] = sv
+else:
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            fail(f"syntax error at line {lineno}: expected KEY=VALUE")
+        k, rhs = line.split("=", 1)
+        k = k.strip()
+        if not KEY_RE.match(k):
+            fail(f"invalid key name at line {lineno}: {k!r}")
+        rhs = rhs.lstrip(" \t")
+        if rhs.startswith("'"):
+            end = rhs.find("'", 1)
+            if end == -1:
+                fail(f"unterminated single-quoted string for {k} at line {lineno}")
+            val = rhs[1:end]
+            tail = rhs[end + 1:].strip()
+            if tail and not tail.startswith("#"):
+                fail(f"unexpected trailing tokens for {k} at line {lineno}")
+        elif rhs.startswith('"'):
+            out_chars = []
+            i = 1
+            closed = False
+            while i < len(rhs):
+                ch = rhs[i]
+                if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in ('"', "\\"):
+                    out_chars.append(rhs[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    closed = True
+                    i += 1
+                    break
+                out_chars.append(ch)
+                i += 1
+            if not closed:
+                fail(f"unterminated double-quoted string for {k} at line {lineno}")
+            tail = rhs[i:].strip()
+            if tail and not tail.startswith("#"):
+                fail(f"unexpected trailing tokens for {k} at line {lineno}")
+            val = "".join(out_chars)
+        else:
+            val = rhs.rstrip(" \t")
+            if UNQUOTED_META_RE.search(val):
+                fail(f"disallowed unquoted shell metacharacter in {k} at line {lineno}")
+        if CTRL_RE.search(val) or SHELL_DANGER_RE.search(val):
+            fail(f"forbidden control character or shell expansion in {k} at line {lineno}")
+        raw_pairs[k] = val
+
+accepted = {}
+for k, v in raw_pairs.items():
+    if k not in ALLOWLIST:
+        print(f"remote-config: rejected disallowed key '{k}'", file=sys.stderr)
+        continue
+    accepted[k] = v
+
+def check_url(key_name, u, mode):
+    if not u:
+        return ""
+    if u.startswith("-") or re.search(r"\s", u) or CTRL_RE.search(u):
+        fail(f"unsafe URL in {key_name}")
+    pat = VLC_URL_RE if mode == "vlc" else CHROME_URL_RE
+    if not pat.match(u):
+        fail(f"disallowed URL scheme in {key_name} for mode={mode}")
+    scheme, sep, rest = u.partition("://")
+    return scheme.lower() + sep + rest
+
+def check_uint(key_name, val, lo, hi, allow_empty=False):
+    if allow_empty and val == "":
+        return
+    if not re.fullmatch(r"[0-9]+", val):
+        fail(f"invalid integer for {key_name}: {val!r}")
+    iv = int(val)
+    if iv < lo or iv > hi:
+        fail(f"value out of range for {key_name}: {iv} (expected {lo}..{hi})")
+
+eff_mode1 = accepted.get("MODE", os.environ.get("KM_LOCAL_MODE", "chrome")).lower()
+if eff_mode1 == "chromium":
+    eff_mode1 = "chrome"
+eff_mode2 = accepted.get("MODE2", os.environ.get("KM_LOCAL_MODE2", "")).lower()
+if eff_mode2 == "chromium":
+    eff_mode2 = "chrome"
+
+for k, v in accepted.items():
+    vl = v.lower()
+    if k == "MODE":
+        if vl not in ("chrome", "chromium", "vlc"):
+            fail(f"invalid MODE: {v!r}")
+    elif k == "MODE2":
+        if vl not in ("", "chrome", "chromium", "vlc"):
+            fail(f"invalid MODE2: {v!r}")
+    elif k == "URL":
+        if not v:
+            fail("URL cannot be empty")
+        accepted[k] = check_url(k, v, eff_mode1)
+    elif k == "URL2":
+        if v:
+            accepted[k] = check_url(k, v, eff_mode2 or "chrome")
+    elif k in ("URL_LIST", "URL_LIST_2"):
+        if v:
+            m = eff_mode1 if k == "URL_LIST" else (eff_mode2 or "chrome")
+            entries = [p.strip() for p in v.split("|") if p.strip()]
+            if not entries:
+                fail(f"{k} contains no URLs")
+            accepted[k] = "|".join(check_url(k, entry, m) for entry in entries)
+    elif k in ("OUTPUT", "OUTPUT2"):
+        if v and not OUTPUT_RE.match(v):
+            fail(f"invalid output name for {k}: {v!r}")
+    elif k in ("FORCE_RESOLUTION", "FORCE_RESOLUTION_2"):
+        if v and not RES_RE.match(v):
+            fail(f"invalid resolution for {k}: {v!r}")
+    elif k in ("FORCE_ROTATION", "FORCE_ROTATION_2"):
+        if v not in VALID_ROTATIONS:
+            fail(f"invalid rotation for {k}: {v!r}")
+    elif k == "CHROME_SCALE":
+        if v:
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", v):
+                fail(f"invalid CHROME_SCALE: {v!r}")
+            fv = float(v)
+            if fv <= 0.0 or fv > 10.0:
+                fail(f"CHROME_SCALE out of range: {v!r}")
+    elif k in ("CHROME_VIA_JSMPEG", "VLC_RTSP_HARDENING"):
+        if vl not in ("auto", "true", "false"):
+            fail(f"invalid tristate for {k}: {v!r}")
+    elif k == "FRIGATE_BIRDSEYE_AUTO_FILL":
+        if vl not in ("", "true", "false"):
+            fail(f"invalid FRIGATE_BIRDSEYE_AUTO_FILL: {v!r}")
+    elif k in ("FRIGATE_HIDE_CHROME", "VLC_LOOP", "VLC_NO_AUDIO", "HEALTH_ACCEPT_AUTH_REQUIRED"):
+        if vl not in ("true", "false"):
+            fail(f"invalid boolean for {k}: {v!r}")
+    elif k == "FRIGATE_DARK_MODE":
+        if vl not in ("", "none", "light", "dark", "system"):
+            fail(f"invalid FRIGATE_DARK_MODE: {v!r}")
+    elif k == "FRIGATE_THEME":
+        if not THEME_RE.match(v):
+            fail(f"invalid FRIGATE_THEME: {v!r}")
+    elif k == "VLC_CLOCK_SYNCHRO":
+        if v not in ("-1", "0", "1"):
+            fail(f"invalid VLC_CLOCK_SYNCHRO: {v!r}")
+    elif k in ("RESTART_SCHEDULE", "DISPLAY_OFF_AT", "DISPLAY_ON_AT"):
+        if v and not HHMM_RE.match(v):
+            fail(f"invalid HH:MM for {k}: {v!r}")
+    elif k in ("URL_ROTATE_INTERVAL", "URL_ROTATE_INTERVAL_2"):
+        check_uint(k, v, 0, 86400)
+    elif k in ("FRIGATE_BIRDSEYE_WIDTH", "FRIGATE_BIRDSEYE_HEIGHT"):
+        check_uint(k, v, 320, 16384, allow_empty=True)
+    elif k == "FRIGATE_BIRDSEYE_MARGIN":
+        check_uint(k, v, 0, 2000)
+    elif k == "VLC_NETWORK_CACHING":
+        check_uint(k, v, 0, 60000, allow_empty=True)
+    elif k == "VLC_CLOCK_JITTER":
+        check_uint(k, v, 0, 60000)
+    elif k == "HEALTH_INTERVAL":
+        check_uint(k, v, 5, 3600)
+    elif k in ("STALL_RETRIES", "VLC_STALL_RETRIES"):
+        check_uint(k, v, 0, 10000)
+    elif k == "HEALTH_RETRIES":
+        check_uint(k, v, 1, 1000)
+    elif k == "SCREEN_DELAY":
+        check_uint(k, v, 0, 86400)
+    elif k == "INSTANCE_MAX_MEM_MB":
+        check_uint(k, v, 0, 131072)
+
+out = sys.stdout.buffer
+for k in sorted(accepted.keys()):
+    out.write(k.encode("utf-8") + b"\x00" + accepted[k].encode("utf-8") + b"\x00")
+PY
+}
+
+_apply_remote_parsed_file() {
+  local parsed_file=$1
+  [ -r "$parsed_file" ] || return 1
+  local _rk _rv
+  while IFS= read -r -d '' _rk && IFS= read -r -d '' _rv; do
+    case "$_rk" in
+      MODE)                         MODE="$_rv" ;;
+      URL)                          URL="$_rv" ;;
+      OUTPUT)                       OUTPUT="$_rv" ;;
+      FORCE_RESOLUTION)             FORCE_RESOLUTION="$_rv" ;;
+      FORCE_ROTATION)               FORCE_ROTATION="$_rv" ;;
+      MODE2)                        MODE2="$_rv" ;;
+      URL2)                         URL2="$_rv" ;;
+      OUTPUT2)                      OUTPUT2="$_rv" ;;
+      FORCE_RESOLUTION_2)           FORCE_RESOLUTION_2="$_rv" ;;
+      FORCE_ROTATION_2)             FORCE_ROTATION_2="$_rv" ;;
+      URL_LIST)                     URL_LIST="$_rv" ;;
+      URL_LIST_2)                   URL_LIST_2="$_rv" ;;
+      URL_ROTATE_INTERVAL)          URL_ROTATE_INTERVAL="$_rv" ;;
+      URL_ROTATE_INTERVAL_2)        URL_ROTATE_INTERVAL_2="$_rv" ;;
+      CHROME_SCALE)                 CHROME_SCALE="$_rv" ;;
+      CHROME_VIA_JSMPEG)            CHROME_VIA_JSMPEG="$_rv" ;;
+      FRIGATE_BIRDSEYE_AUTO_FILL)   FRIGATE_BIRDSEYE_AUTO_FILL="$_rv" ;;
+      FRIGATE_HIDE_CHROME)          FRIGATE_HIDE_CHROME="$_rv" ;;
+      FRIGATE_BIRDSEYE_WIDTH)       FRIGATE_BIRDSEYE_WIDTH="$_rv" ;;
+      FRIGATE_BIRDSEYE_HEIGHT)      FRIGATE_BIRDSEYE_HEIGHT="$_rv" ;;
+      FRIGATE_BIRDSEYE_MARGIN)      FRIGATE_BIRDSEYE_MARGIN="$_rv" ;;
+      FRIGATE_DARK_MODE)            FRIGATE_DARK_MODE="$_rv" ;;
+      FRIGATE_THEME)                FRIGATE_THEME="$_rv" ;;
+      VLC_LOOP)                     VLC_LOOP="$_rv" ;;
+      VLC_NO_AUDIO)                 VLC_NO_AUDIO="$_rv" ;;
+      VLC_NETWORK_CACHING)          VLC_NETWORK_CACHING="$_rv" ;;
+      VLC_RTSP_HARDENING)           VLC_RTSP_HARDENING="$_rv" ;;
+      VLC_CLOCK_JITTER)             VLC_CLOCK_JITTER="$_rv" ;;
+      VLC_CLOCK_SYNCHRO)            VLC_CLOCK_SYNCHRO="$_rv" ;;
+      HEALTH_INTERVAL)              HEALTH_INTERVAL="$_rv" ;;
+      HEALTH_ACCEPT_AUTH_REQUIRED)  HEALTH_ACCEPT_AUTH_REQUIRED="$_rv" ;;
+      STALL_RETRIES)                STALL_RETRIES="$_rv" ;;
+      VLC_STALL_RETRIES)            VLC_STALL_RETRIES="$_rv" ;;
+      HEALTH_RETRIES)               HEALTH_RETRIES="$_rv" ;;
+      SCREEN_DELAY)                 SCREEN_DELAY="$_rv" ;;
+      INSTANCE_MAX_MEM_MB)          INSTANCE_MAX_MEM_MB="$_rv" ;;
+      RESTART_SCHEDULE)             RESTART_SCHEDULE="$_rv" ;;
+      DISPLAY_OFF_AT)               DISPLAY_OFF_AT="$_rv" ;;
+      DISPLAY_ON_AT)                DISPLAY_ON_AT="$_rv" ;;
+    esac
+  done < "$parsed_file"
+  return 0
+}
+
+_remote_config_cache_dir() {
+  if [ -n "${PROFILE_PERSIST_ROOT:-}" ]; then
+    printf '%s\n' "${PROFILE_PERSIST_ROOT%/}"
+  elif [ -n "${PROFILE_ROOT:-}" ]; then
+    printf '%s\n' "${PROFILE_ROOT%/}"
+  else
+    printf '%s/.local/share/kiosk-monitor\n' "$(gui_user_home "${GUI_USER:-${USER:-}}")"
+  fi
+}
+
+_remote_config_atomic_write() {
+  local target=$1 content_file=$2
+  local dir tmp
+  dir=$(dirname "$target")
+  mkdir -p "$dir" 2>/dev/null || return 1
+  tmp=$(mktemp "${dir}/.km-rc.XXXXXX" 2>/dev/null) || return 1
+  cp "$content_file" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod 0600 "$tmp" 2>/dev/null || true
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${GUI_USER:-}" ] && [ "$GUI_USER" != "root" ]; then
+    chown "$GUI_USER":"$GUI_USER" "$tmp" 2>/dev/null || true
+  fi
+  mv -f "$tmp" "$target" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
+_remote_config_write_meta() {
+  local cache_dir=$1 status=$2 source=$3 last_sync=$4 hash=$5 red_url=$6
+  local tmp
+  tmp=$(mktemp) || return 1
+  {
+    printf 'STATUS=%s\n' "$status"
+    printf 'SOURCE=%s\n' "$source"
+    printf 'LAST_SYNC=%s\n' "$last_sync"
+    printf 'HASH=%s\n' "$hash"
+    printf 'URL=%s\n' "$red_url"
+  } > "$tmp"
+  _remote_config_atomic_write "${cache_dir%/}/remote-config.meta" "$tmp" || true
+  rm -f "$tmp"
+}
+
+_REMOTE_NEW_ETAG=""
+_REMOTE_NEW_LM=""
+_REMOTE_LAST_EFF_URL=""
+
+_remote_config_verify_sha256() {
+  local file=$1
+  local expected
+  expected=$(printf '%s' "${REMOTE_CONFIG_SHA256:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  [ -n "$expected" ] || return 0
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    log "Remote config error: REMOTE_CONFIG_SHA256 is not a valid 64-char hex digest."
+    return 1
+  fi
+  local actual
+  actual=$(sha256sum "$file" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+  if [ "$actual" != "$expected" ]; then
+    log "Remote config error: SHA256 mismatch (expected ${expected:0:12}…, got ${actual:0:12}…)."
+    return 1
+  fi
+  return 0
+}
+
+# _remote_config_fetch_and_validate:
+#   Returns: 0 = fetched + verified + parsed + subshell-validated
+#            3 = HTTP 304 Not Modified
+#            1 = transport / integrity / parse / validation failure
+_remote_config_fetch_and_validate() {
+  local cache_dir=$1 parsed_out=$2 raw_out=$3
+  _REMOTE_NEW_ETAG=""
+  _REMOTE_NEW_LM=""
+  local eff_url
+  if ! eff_url=$(_expand_remote_config_url "${REMOTE_CONFIG_URL:-}" 2>&1); then
+    log "Remote config rejected: $eff_url"
+    return 1
+  fi
+  _REMOTE_LAST_EFF_URL="$eff_url"
+  REMOTE_CONFIG_LAST_URL=$(_redact_url_credentials "$eff_url")
+
+  local allow_http proto_spec
+  allow_http=$(printf '%s' "${REMOTE_CONFIG_ALLOW_INSECURE_HTTP:-false}" | tr '[:upper:]' '[:lower:]')
+  if [ "$allow_http" = "true" ]; then
+    proto_spec="=http,https"
+  else
+    proto_spec="=https"
+  fi
+
+  local etag_file="${cache_dir%/}/remote-config.etag"
+  local prev_etag="" prev_lm=""
+  if [ -r "$etag_file" ]; then
+    prev_etag=$(awk -F= '$1=="ETAG"{sub(/^[^=]*=/,""); print; exit}' "$etag_file" 2>/dev/null || true)
+    prev_lm=$(awk -F= '$1=="LAST_MODIFIED"{sub(/^[^=]*=/,""); print; exit}' "$etag_file" 2>/dev/null || true)
+  fi
+
+  local cfg_stdin=""
+  if [ -n "$prev_etag" ]; then
+    cfg_stdin+="header = \"If-None-Match: $(_curl_cfg_escape "$prev_etag")\""$'\n'
+  fi
+  if [ -n "$prev_lm" ]; then
+    cfg_stdin+="header = \"If-Modified-Since: $(_curl_cfg_escape "$prev_lm")\""$'\n'
+  fi
+  if [ -n "${REMOTE_CONFIG_AUTH_FILE:-}" ]; then
+    if [ ! -r "$REMOTE_CONFIG_AUTH_FILE" ]; then
+      log "Remote config error: REMOTE_CONFIG_AUTH_FILE '$REMOTE_CONFIG_AUTH_FILE' is not readable."
+      return 1
+    fi
+    local auth_line
+    while IFS= read -r auth_line || [ -n "$auth_line" ]; do
+      auth_line="${auth_line#"${auth_line%%[![:space:]]*}"}"
+      auth_line="${auth_line%"${auth_line##*[![:space:]]}"}"
+      case "$auth_line" in ""|\#*) continue ;; esac
+      cfg_stdin+="header = \"$(_curl_cfg_escape "$auth_line")\""$'\n'
+    done < "$REMOTE_CONFIG_AUTH_FILE"
+  fi
+
+  local hdr_tmp
+  hdr_tmp=$(mktemp) || return 1
+  chmod 0600 "$hdr_tmp" 2>/dev/null || true
+  local http_code="" curl_rc=0
+  # Never follow redirects when custom auth headers are supplied via
+  # REMOTE_CONFIG_AUTH_FILE (curl forwards non-Authorization headers cross-host).
+  local -a redir_args=( -L --max-redirs 5 )
+  if [ -n "${REMOTE_CONFIG_AUTH_FILE:-}" ]; then
+    redir_args=( --max-redirs 0 )
+  fi
+  # Deliberately NEVER pass -k / --insecure here (do not inherit IGNORE_TLS_ERRORS).
+  if [ -n "$cfg_stdin" ]; then
+    http_code=$(printf '%s' "$cfg_stdin" | curl -sS \
+      "${redir_args[@]}" \
+      --proto "$proto_spec" --proto-redir "$proto_spec" \
+      --max-filesize 65536 \
+      --connect-timeout 5 --max-time 15 \
+      -D "$hdr_tmp" -o "$raw_out" -w "%{http_code}" \
+      --config - -- "$eff_url" 2>/dev/null) || curl_rc=$?
+  else
+    http_code=$(curl -sS \
+      "${redir_args[@]}" \
+      --proto "$proto_spec" --proto-redir "$proto_spec" \
+      --max-filesize 65536 \
+      --connect-timeout 5 --max-time 15 \
+      -D "$hdr_tmp" -o "$raw_out" -w "%{http_code}" \
+      -- "$eff_url" 2>/dev/null) || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$hdr_tmp"
+    log "Remote config fetch failed for $REMOTE_CONFIG_LAST_URL (curl rc=$curl_rc)"
+    return 1
+  fi
+  if [ "$http_code" = "304" ]; then
+    rm -f "$hdr_tmp"
+    return 3
+  fi
+  if [ "$http_code" != "200" ]; then
+    rm -f "$hdr_tmp"
+    log "Remote config fetch returned HTTP ${http_code:-000} for $REMOTE_CONFIG_LAST_URL"
+    return 1
+  fi
+
+  local sz
+  sz=$(wc -c < "$raw_out" 2>/dev/null | tr -d '[:space:]' || echo 0)
+  if ! [[ "$sz" =~ ^[0-9]+$ ]] || [ "$sz" -eq 0 ] || [ "$sz" -gt 65536 ]; then
+    rm -f "$hdr_tmp"
+    log "Remote config rejected: invalid payload size (${sz} bytes)"
+    return 1
+  fi
+
+  _REMOTE_NEW_ETAG=$(awk -F: 'tolower($1)=="etag"{sub(/^[^:]*:[[:space:]]*/,""); gsub(/\r$/,""); v=$0} END{print v}' "$hdr_tmp" 2>/dev/null || true)
+  _REMOTE_NEW_LM=$(awk -F: 'tolower($1)=="last-modified"{sub(/^[^:]*:[[:space:]]*/,""); gsub(/\r$/,""); v=$0} END{print v}' "$hdr_tmp" 2>/dev/null || true)
+  rm -f "$hdr_tmp"
+
+  if ! _remote_config_verify_sha256 "$raw_out"; then
+    return 1
+  fi
+
+  local err_tmp parse_err=""
+  err_tmp=$(mktemp) || return 1
+  if ! _parse_remote_config "$raw_out" > "$parsed_out" 2> "$err_tmp"; then
+    parse_err=$(cat "$err_tmp" 2>/dev/null || true)
+    rm -f "$err_tmp"
+    log "Remote config parse/validation failed: $parse_err"
+    return 1
+  fi
+  parse_err=$(cat "$err_tmp" 2>/dev/null || true)
+  rm -f "$err_tmp"
+  if [ -n "$parse_err" ]; then
+    local _pl
+    while IFS= read -r _pl; do
+      [ -n "$_pl" ] && log "$_pl"
+    done <<< "$parse_err"
+  fi
+
+  # Subshell pre-validation of the full merged config before committing cache.
+  if ! (
+    if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+      reset_config_defaults
+      # shellcheck disable=SC1090
+      . "$CONFIG_FILE"
+    fi
+    _apply_remote_parsed_file "$parsed_out"
+    main_init
+    validate_runtime_config
+  ) >/dev/null 2>&1; then
+    log "Remote config failed merged validate_runtime_config check — keeping existing config."
+    return 1
+  fi
+  return 0
+}
+
+_remote_config_save_cache() {
+  local cache_dir=$1 raw_file=$2
+  _remote_config_atomic_write "${cache_dir%/}/remote-config.cache" "$raw_file" || return 1
+  local etag_tmp
+  etag_tmp=$(mktemp) || return 0
+  {
+    [ -n "${_REMOTE_NEW_ETAG:-}" ] && printf 'ETAG=%s\n' "$_REMOTE_NEW_ETAG"
+    [ -n "${_REMOTE_NEW_LM:-}" ]   && printf 'LAST_MODIFIED=%s\n' "$_REMOTE_NEW_LM"
+  } > "$etag_tmp"
+  _remote_config_atomic_write "${cache_dir%/}/remote-config.etag" "$etag_tmp" || true
+  rm -f "$etag_tmp"
+  return 0
+}
+
+# _apply_remote_config_overlay <mode>
+#   mode="startup" : live fetch + cache fallback; overlays allowlisted vars in-place.
+#   mode="cache"   : apply already-cached validated remote-config.cache in-place.
+#   mode="poll"    : live conditional fetch; returns 10 ONLY if effective config changed.
+_apply_remote_config_overlay() {
+  local mode=${1:-startup}
+  if [ -z "${REMOTE_CONFIG_URL:-}" ]; then
+    REMOTE_CONFIG_STATUS="disabled"
+    REMOTE_CONFIG_SOURCE="local"
+    REMOTE_CONFIG_APPLIED_HASH=""
+    REMOTE_CONFIG_LAST_URL=""
+    return 0
+  fi
+  if [ -z "${LOCAL_BASE_MODE:-}" ]; then
+    LOCAL_BASE_MODE="${MODE:-chrome}"
+    LOCAL_BASE_MODE2="${MODE2:-}"
+  fi
+  local cache_dir cache_file parsed_tmp raw_tmp now rc=0 new_hash=""
+  cache_dir=$(_remote_config_cache_dir)
+  cache_file="${cache_dir%/}/remote-config.cache"
+  now=$(date +%s)
+
+  if [ "$mode" = "cache" ]; then
+    [ -r "$cache_file" ] || return 0
+    parsed_tmp=$(mktemp) || return 0
+    chmod 0600 "$parsed_tmp" 2>/dev/null || true
+    if _remote_config_verify_sha256 "$cache_file" && _parse_remote_config "$cache_file" > "$parsed_tmp" 2>/dev/null; then
+      if ( _apply_remote_parsed_file "$parsed_tmp"; main_init; validate_runtime_config ) >/dev/null 2>&1; then
+        _apply_remote_parsed_file "$parsed_tmp"
+        new_hash=$(sha256sum "$parsed_tmp" 2>/dev/null | awk '{print $1}')
+        REMOTE_CONFIG_APPLIED_HASH="$new_hash"
+        [ -z "$REMOTE_CONFIG_LAST_URL" ] && REMOTE_CONFIG_LAST_URL=$(_redact_url_credentials "$REMOTE_CONFIG_URL")
+      fi
+    fi
+    rm -f "$parsed_tmp"
+    return 0
+  fi
+
+  parsed_tmp=$(mktemp) || return 0
+  raw_tmp=$(mktemp) || { rm -f "$parsed_tmp"; return 0; }
+  chmod 0600 "$parsed_tmp" "$raw_tmp" 2>/dev/null || true
+
+  _remote_config_fetch_and_validate "$cache_dir" "$parsed_tmp" "$raw_tmp" || rc=$?
+
+  if [ "$mode" = "poll" ]; then
+    if [ "$rc" -eq 3 ]; then
+      REMOTE_CONFIG_STATUS="not-modified"
+      REMOTE_CONFIG_LAST_SYNC="$now"
+      _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "${REMOTE_CONFIG_SOURCE:-local}" "$now" "${REMOTE_CONFIG_APPLIED_HASH:-}" "${REMOTE_CONFIG_LAST_URL:-}"
+      rm -f "$parsed_tmp" "$raw_tmp"
+      return 0
+    elif [ "$rc" -eq 0 ]; then
+      new_hash=$(sha256sum "$parsed_tmp" 2>/dev/null | awk '{print $1}')
+      _remote_config_save_cache "$cache_dir" "$raw_tmp" || true
+      REMOTE_CONFIG_LAST_SYNC="$now"
+      if [ "$new_hash" = "${REMOTE_CONFIG_APPLIED_HASH:-}" ]; then
+        REMOTE_CONFIG_STATUS="ok"
+        _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "${REMOTE_CONFIG_SOURCE:-local}" "$now" "${REMOTE_CONFIG_APPLIED_HASH:-}" "${REMOTE_CONFIG_LAST_URL:-}"
+        rm -f "$parsed_tmp" "$raw_tmp"
+        return 0
+      fi
+      REMOTE_CONFIG_STATUS="ok"
+      REMOTE_CONFIG_SOURCE="remote"
+      REMOTE_CONFIG_APPLIED_HASH="$new_hash"
+      _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "$REMOTE_CONFIG_SOURCE" "$now" "$new_hash" "${REMOTE_CONFIG_LAST_URL:-}"
+      log "Remote config updated (${new_hash:0:12}) from ${REMOTE_CONFIG_LAST_URL:-} — reloading instances."
+      rm -f "$parsed_tmp" "$raw_tmp"
+      return 10
+    else
+      REMOTE_CONFIG_STATUS="error"
+      _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "${REMOTE_CONFIG_SOURCE:-local}" "${REMOTE_CONFIG_LAST_SYNC:-0}" "${REMOTE_CONFIG_APPLIED_HASH:-}" "${REMOTE_CONFIG_LAST_URL:-}"
+      rm -f "$parsed_tmp" "$raw_tmp"
+      return 0
+    fi
+  fi
+
+  # startup / SIGHUP mode
+  if [ "$rc" -eq 0 ]; then
+    new_hash=$(sha256sum "$parsed_tmp" 2>/dev/null | awk '{print $1}')
+    _remote_config_save_cache "$cache_dir" "$raw_tmp" || true
+    _apply_remote_parsed_file "$parsed_tmp"
+    REMOTE_CONFIG_STATUS="ok"
+    REMOTE_CONFIG_SOURCE="remote"
+    REMOTE_CONFIG_LAST_SYNC="$now"
+    REMOTE_CONFIG_APPLIED_HASH="$new_hash"
+    _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "$REMOTE_CONFIG_SOURCE" "$now" "$new_hash" "${REMOTE_CONFIG_LAST_URL:-}"
+    log "Loaded remote config (${new_hash:0:12}) from ${REMOTE_CONFIG_LAST_URL:-}"
+  elif [ -r "$cache_file" ] && _remote_config_verify_sha256 "$cache_file" && _parse_remote_config "$cache_file" > "$parsed_tmp" 2>/dev/null \
+       && ( _apply_remote_parsed_file "$parsed_tmp"; main_init; validate_runtime_config ) >/dev/null 2>&1; then
+    new_hash=$(sha256sum "$parsed_tmp" 2>/dev/null | awk '{print $1}')
+    _apply_remote_parsed_file "$parsed_tmp"
+    REMOTE_CONFIG_APPLIED_HASH="$new_hash"
+    if [ "$rc" -eq 3 ]; then
+      REMOTE_CONFIG_STATUS="not-modified"
+      REMOTE_CONFIG_SOURCE="cache"
+      REMOTE_CONFIG_LAST_SYNC="$now"
+      log "Remote config unchanged (HTTP 304) — applied cached snapshot (${new_hash:0:12})."
+    else
+      REMOTE_CONFIG_STATUS="cached-fallback"
+      REMOTE_CONFIG_SOURCE="cache"
+      log "Remote config unreachable — falling back to cached snapshot (${new_hash:0:12})."
+    fi
+    _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "$REMOTE_CONFIG_SOURCE" "${REMOTE_CONFIG_LAST_SYNC:-0}" "$new_hash" "${REMOTE_CONFIG_LAST_URL:-}"
+  else
+    REMOTE_CONFIG_STATUS="error"
+    REMOTE_CONFIG_SOURCE="local"
+    _remote_config_write_meta "$cache_dir" "$REMOTE_CONFIG_STATUS" "$REMOTE_CONFIG_SOURCE" "${REMOTE_CONFIG_LAST_SYNC:-0}" "" "${REMOTE_CONFIG_LAST_URL:-}"
+    log "Remote config unavailable and no valid cache present — continuing with local config."
+  fi
+  rm -f "$parsed_tmp" "$raw_tmp"
+  return 0
+}
+
+_doctor_check_remote_config() {
+  [ -n "${REMOTE_CONFIG_URL:-}" ] || return 0
+  local eff_url err_msg
+  if eff_url=$(_expand_remote_config_url "$REMOTE_CONFIG_URL" 2>&1); then
+    local red_u
+    red_u=$(_redact_url_credentials "$eff_url")
+    case "$eff_url" in
+      http://*)
+        doctor_warn "REMOTE_CONFIG_URL uses plain HTTP ($red_u) via REMOTE_CONFIG_ALLOW_INSECURE_HTTP=true — prefer HTTPS"
+        ;;
+      https://*)
+        doctor_ok "REMOTE_CONFIG_URL is HTTPS: $red_u (interval=${REMOTE_CONFIG_INTERVAL:-300}s)"
+        ;;
+    esac
+  else
+    err_msg="$eff_url"
+    doctor_error "REMOTE_CONFIG_URL invalid: $err_msg"
+  fi
+  if [ -n "${REMOTE_CONFIG_AUTH_FILE:-}" ]; then
+    if [ ! -r "$REMOTE_CONFIG_AUTH_FILE" ]; then
+      doctor_error "REMOTE_CONFIG_AUTH_FILE is not readable: $REMOTE_CONFIG_AUTH_FILE"
+    else
+      local perms
+      perms=$(stat -c %a "$REMOTE_CONFIG_AUTH_FILE" 2>/dev/null || echo "")
+      if [[ "$perms" =~ ^[0-9]+$ ]] && [ $(( 8#$perms & 8#077 )) -ne 0 ]; then
+        doctor_warn "REMOTE_CONFIG_AUTH_FILE $REMOTE_CONFIG_AUTH_FILE has permissive mode $perms — run chmod 0600"
+      else
+        doctor_ok "REMOTE_CONFIG_AUTH_FILE readable with restricted permissions: $REMOTE_CONFIG_AUTH_FILE"
+      fi
+    fi
+  fi
+  if [ -n "${REMOTE_CONFIG_SHA256:-}" ]; then
+    if [[ "${REMOTE_CONFIG_SHA256,,}" =~ ^[0-9a-f]{64}$ ]]; then
+      doctor_ok "REMOTE_CONFIG_SHA256 digest format valid"
+    else
+      doctor_error "REMOTE_CONFIG_SHA256 must be a 64-character hex SHA256 digest"
+    fi
+  fi
+  local cache_dir meta_file cache_file
+  cache_dir=$(_remote_config_cache_dir)
+  cache_file="${cache_dir%/}/remote-config.cache"
+  meta_file="${cache_dir%/}/remote-config.meta"
+  if [ -f "$cache_file" ]; then
+    local st="" src="" ts=""
+    if [ -r "$meta_file" ]; then
+      st=$(awk -F= '$1=="STATUS"{print $2; exit}' "$meta_file" 2>/dev/null || true)
+      src=$(awk -F= '$1=="SOURCE"{print $2; exit}' "$meta_file" 2>/dev/null || true)
+      ts=$(awk -F= '$1=="LAST_SYNC"{print $2; exit}' "$meta_file" 2>/dev/null || true)
+    fi
+    doctor_ok "remote config cache present at $cache_file (status=${st:-cached}, source=${src:-cache}, last_sync=${ts:-0})"
+  else
+    doctor_warn "no remote config cache yet at $cache_file (will populate on first --run sync)"
+  fi
+}
+
+_doctor_check_playlist() {
+  local id rot_iv len sth stall_window
+  for id in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] || continue
+    rot_iv="${INSTANCE_ROTATE_INTERVAL[$id]:-0}"
+    len="${INSTANCE_PLAYLIST_LEN[$id]:-1}"
+    if [ "$len" -gt 1 ] && [ "$rot_iv" -gt 0 ]; then
+      doctor_ok "instance $id: playlist active ($len slides, rotate every ${rot_iv}s via localhost CDP)"
+      sth="${INSTANCE_STALL_THRESHOLD[$id]:-${STALL_RETRIES:-3}}"
+      stall_window=$(( ${HEALTH_INTERVAL:-30} * sth ))
+      if [ "$sth" -gt 0 ] && [ "$rot_iv" -gt "$stall_window" ]; then
+        doctor_warn "instance $id: URL_ROTATE_INTERVAL (${rot_iv}s) > HEALTH_INTERVAL*STALL_RETRIES (${stall_window}s) — static slides may trigger freeze restarts before rotating; set STALL_RETRIES=0 or raise STALL_RETRIES"
+      fi
+    elif [ "$len" -gt 1 ] && [ "$rot_iv" -eq 0 ]; then
+      doctor_warn "instance $id: URL_LIST has $len slides but rotation interval is 0 (rotation disabled — only slide 1 will display)"
+    fi
+  done
 }
 
 # doctor_self orchestrates the read-only checks in the order they need
@@ -7250,6 +9567,8 @@ doctor_self() {
   _resolve_chrome_via_jsmpeg_auto
   refresh_outputs >/dev/null 2>&1 || true
   _doctor_check_outputs_and_mapping
+  _doctor_check_playlist
+  _doctor_check_remote_config
   _doctor_check_frigate
   _doctor_check_chrome_birdseye_strategy
   _doctor_check_vlc_rtsp_streams
@@ -7268,7 +9587,8 @@ Usage:
   kiosk-monitor --configure               Same TUI, explicit
   kiosk-monitor --install [--url URL] [--mode chrome|vlc] [--output NAME]
                           [--url2 URL] [--mode2 chrome|vlc] [--output2 NAME]
-                          [--gui-user USER] [--no-start] [--skip-apt] [--base-url URL]
+                          [--gui-user USER] [--no-start] [--no-interactive] [--skip-apt]
+                          [--base-url URL]
                           [--chrome-via-jsmpeg | --no-chrome-via-jsmpeg | --auto-chrome-via-jsmpeg]
   kiosk-monitor --update  [--check] [--local] [--force] [--base-url URL]
                           [--gui-user USER] [--mode chrome|vlc] [--no-restart] [--skip-apt]
@@ -7276,10 +9596,11 @@ Usage:
   kiosk-monitor --reconfig | --reconfigure
   kiosk-monitor --status [--json]
   kiosk-monitor --doctor
-  kiosk-monitor --discover-streams URL [--rtsp-port N] [--user USER] [--password PASS] [--insecure]
-                                          Probe Frigate or go2rtc and print
-                                          WebUI view and RTSP stream URLs ready
-                                          for kiosk-monitor.conf
+  kiosk-monitor --discover-streams URL [--rtsp-port N] [--user USER] [--password PASS]
+                                       [--api-key KEY | --api-key-file PATH] [--insecure]
+                                          Probe Frigate, go2rtc, MediaMTX, Viseron, or
+                                          UniFi Protect and print WebUI view and RTSP
+                                          stream URLs ready for kiosk-monitor.conf
   kiosk-monitor --logs [--follow | --no-follow] [--lines N|all] [--all]
   kiosk-monitor --help | --version
 
@@ -7290,10 +9611,15 @@ Global options (accepted before or after any subcommand):
 Config (/etc/kiosk-monitor/kiosk-monitor.conf):
   MODE       chrome or vlc                     (instance 1, required)
   URL        target URL/stream                 (instance 1, required)
+  URL_LIST   pipe-delimited playlist URLs      (instance 1, optional)
+  URL_ROTATE_INTERVAL seconds between slides   (0 = disabled)
   OUTPUT     output name e.g. HDMI-A-1         (optional; auto-detect)
   MODE2      chrome, vlc, or empty             (instance 2, optional)
   URL2       target URL/stream                 (instance 2)
+  URL_LIST_2 pipe-delimited playlist URLs      (instance 2, optional)
+  URL_ROTATE_INTERVAL_2 seconds between slides (0 = disabled)
   OUTPUT2    output name e.g. HDMI-A-2         (instance 2)
+  REMOTE_CONFIG_URL HTTPS pull config overlay  (optional; supports {hostname})
 
 Run as root for install/update/remove/reconfig. Runtime service runs as
 the detected desktop user. Primary-target prereqs on Raspberry Pi OS
@@ -7473,10 +9799,12 @@ if [ -n "${BIRDSEYE_AUTO_FILL:-}${BIRDSEYE_MATCH_PATTERN:-}${BIRDSEYE_EXTENSION_
 fi
 
 # prepare_runtime_state: post-config-load setup shared by initial startup and
-# SIGHUP reload. Applies aliases/smart defaults, normalizes, validates, builds
-# per-instance metadata, refreshes output geometry, applies display overrides,
-# and writes labwc window rules.
+# SIGHUP/remote reload. Applies remote allowlisted overlay (if configured),
+# aliases/smart defaults, normalizes, validates, builds per-instance metadata,
+# refreshes output geometry, applies display overrides, and writes labwc rules.
 prepare_runtime_state() {
+  local remote_mode=${1:-startup}
+  _apply_remote_config_overlay "$remote_mode" || true
   main_init
   validate_runtime_config || return 1
   setup_instances
@@ -7501,26 +9829,42 @@ prepare_runtime_state() {
 # watchdog state arrays. Used by the initial launch and by SIGHUP reload.
 relaunch_all_instances() {
   INSTANCES_STOPPED=false
-  local id
+  local id now_ts
+  now_ts=$(date +%s)
   for id in "${INSTANCES[@]}"; do
     launch_instance "$id" || log_instance "$id" "launch failed; watchdog will retry"
     INSTANCE_HEALTHY_SINCE[$id]=0
     INSTANCE_BACKOFF_UNTIL[$id]=0
     INSTANCE_LAST_HASH[$id]=$(capture_output_hash "$id" || true)
+    if _instance_playlist_active "$id"; then
+      INSTANCE_NEXT_ROTATE[$id]=$((now_ts + INSTANCE_ROTATE_INTERVAL[$id]))
+    else
+      INSTANCE_NEXT_ROTATE[$id]=0
+    fi
   done
   wayland_settle_reroute
   park_cursor
 }
 
 reload_instances() {
-  log "SIGHUP received — reloading configuration from $CONFIG_FILE."
-  # Validate the updated config in a subshell BEFORE stopping running instances
-  # so a syntax/config typo never leaves the displays dark.
+  local trigger=${1:-sighup}
+  local remote_mode="startup"
+  if [ "$trigger" = "remote-cache" ]; then
+    remote_mode="cache"
+    log "Applying validated remote configuration update."
+  else
+    log "SIGHUP received — reloading configuration from $CONFIG_FILE."
+  fi
+  # Validate the updated local (+ cached remote) config in a subshell BEFORE
+  # stopping running instances so a syntax/config typo never leaves displays dark.
   if ! (
     reset_config_defaults
     if [ -f "$CONFIG_FILE" ]; then
       # shellcheck disable=SC1090
       . "$CONFIG_FILE"
+    fi
+    if [ "$remote_mode" = "cache" ]; then
+      _apply_remote_config_overlay cache
     fi
     main_init
     validate_runtime_config
@@ -7533,6 +9877,9 @@ reload_instances() {
     for id in "${INSTANCES[@]}"; do stop_instance "$id"; done
   fi
   INSTANCE_MODE=(); INSTANCE_URL=(); INSTANCE_OUTPUT=()
+  INSTANCE_URL_LIST=(); INSTANCE_ROTATE_INTERVAL=(); INSTANCE_ACTIVE_URL=()
+  INSTANCE_PLAYLIST_IDX=(); INSTANCE_PLAYLIST_LEN=(); INSTANCE_NEXT_ROTATE=()
+  INSTANCE_FRIGATE_MATCHES=(); _FRIGATE_ORIGIN_CACHE=()
   INSTANCE_PID=(); INSTANCE_LAST_HASH=(); INSTANCE_STALL_COUNT=(); INSTANCE_FAIL_COUNT=()
   INSTANCE_HEALTHY_SINCE=(); INSTANCE_BACKOFF_UNTIL=()
   INSTANCE_RESTART_LOG=(); INSTANCE_PROFILE_DIR=(); INSTANCE_MATCH=()
@@ -7550,12 +9897,14 @@ reload_instances() {
     # shellcheck disable=SC1090
     . "$CONFIG_FILE"
   fi
+  LOCAL_BASE_MODE="${MODE:-chrome}"
+  LOCAL_BASE_MODE2="${MODE2:-}"
   [ -z "${GUI_USER:-}" ] && GUI_USER="$saved_gui_user"
   [ "$LOG" = "$LOG_DEFAULT" ] && LOG="$saved_log"
   [ "$STATE_FILE" = "/dev/shm/kiosk-monitor.state" ] && STATE_FILE="$saved_state"
   LOCK_FILE="$saved_lock"
 
-  prepare_runtime_state || { log "Reload aborted: runtime state preparation failed."; return 1; }
+  prepare_runtime_state "$remote_mode" || { log "Reload aborted: runtime state preparation failed."; return 1; }
   relaunch_all_instances
   log "Configuration reloaded."
 }
@@ -7604,7 +9953,7 @@ log "Instances: ${INSTANCES[*]}"
 if [ "$WAIT_FOR_URL" = "true" ]; then
   for id in "${INSTANCES[@]}"; do
     if [ "${INSTANCE_MODE[$id]}" = "vlc" ]; then
-      log_instance "$id" "waiting for ${INSTANCE_URL[$id]} …"
+      log_instance "$id" "waiting for $(_redact_url_credentials "${INSTANCE_URL[$id]}") …"
       wait_for_url_ready_instance "$id" || true
     fi
   done
@@ -7615,13 +9964,67 @@ relaunch_all_instances
 write_runtime_state || true
 
 # --- main watchdog loop ---
+now=$(date +%s)
+next_health_due=$((now + HEALTH_INTERVAL))
+next_remote_due=0
+if [ -n "${REMOTE_CONFIG_URL:-}" ] && [ "${REMOTE_CONFIG_INTERVAL:-0}" -gt 0 ]; then
+  next_remote_due=$((now + REMOTE_CONFIG_INTERVAL))
+fi
 
 while true; do
   if [ "$RELOAD_REQUESTED" = "true" ]; then
     RELOAD_REQUESTED=false
-    reload_instances || true
+    reload_instances sighup || true
+    now=$(date +%s)
+    next_health_due=$((now + HEALTH_INTERVAL))
+    next_remote_due=0
+    if [ -n "${REMOTE_CONFIG_URL:-}" ] && [ "${REMOTE_CONFIG_INTERVAL:-0}" -gt 0 ]; then
+      next_remote_due=$((now + REMOTE_CONFIG_INTERVAL))
+    fi
+    write_runtime_state || true
     continue
   fi
+
+  now=$(date +%s)
+  state_dirty="no"
+
+  # Periodic pull-based remote config sync (only reloads when effective config changes).
+  if [ -n "${REMOTE_CONFIG_URL:-}" ] && [ "${REMOTE_CONFIG_INTERVAL:-0}" -gt 0 ] \
+     && [ "$next_remote_due" -gt 0 ] && [ "$now" -ge "$next_remote_due" ]; then
+    next_remote_due=$((now + REMOTE_CONFIG_INTERVAL))
+    _rc_poll=0
+    _apply_remote_config_overlay poll || _rc_poll=$?
+    state_dirty="yes"
+    if [ "$_rc_poll" -eq 10 ]; then
+      reload_instances remote-cache || true
+      now=$(date +%s)
+      next_health_due=$((now + HEALTH_INTERVAL))
+      if [ -n "${REMOTE_CONFIG_URL:-}" ] && [ "${REMOTE_CONFIG_INTERVAL:-0}" -gt 0 ]; then
+        next_remote_due=$((now + REMOTE_CONFIG_INTERVAL))
+      else
+        next_remote_due=0
+      fi
+      write_runtime_state || true
+      continue
+    fi
+  fi
+
+  # Per-instance Chrome playlist rotation (decoupled from HEALTH_INTERVAL).
+  for id in "${INSTANCES[@]}"; do
+    _instance_playlist_active "$id" || continue
+    [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ] && continue
+    [ "${INSTANCE_PAUSED[$id]:-no}" = "yes" ] && continue
+    [ "${INSTANCE_BACKOFF_UNTIL[$id]:-0}" -gt 0 ] && continue
+    process_alive "${INSTANCE_PID[$id]:-}" || continue
+    if [ "${INSTANCE_NEXT_ROTATE[$id]:-0}" -gt 0 ] && [ "$now" -ge "${INSTANCE_NEXT_ROTATE[$id]}" ]; then
+      _rotate_playlist_instance "$id" "$now" || true
+      state_dirty="yes"
+    fi
+  done
+
+  if [ "$now" -ge "$next_health_due" ]; then
+  next_health_due=$((now + HEALTH_INTERVAL))
+  state_dirty="yes"
   rotate_log_if_needed
   for _lid in "${INSTANCES[@]}"; do
     if [ "${INSTANCE_MODE[$_lid]:-}" = "vlc" ]; then
@@ -7822,7 +10225,7 @@ while true; do
     # 3. health check (HTTP for chrome, RTSP for vlc)
     if health_check_instance "$id"; then
       if [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then
-        log_instance "$id" "target ${INSTANCE_URL[$id]} now reachable — waiting page will redirect"
+        log_instance "$id" "target $(_redact_url_credentials "${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]}}") now reachable — waiting page will redirect"
         INSTANCE_ON_WAITING_PAGE[$id]="no"
       fi
       # Cold-boot CHROME_VIA_JSMPEG=auto recovery: if the startup probe failed
@@ -7868,8 +10271,12 @@ while true; do
       fi
     fi
 
-    # 4. freeze / stall detection via per-output hash
-    if [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then
+    # 4. freeze / stall detection via per-output hash (0 disables freeze restarts)
+    threshold="${INSTANCE_STALL_THRESHOLD[$id]:-$STALL_RETRIES}"
+    [[ "$threshold" =~ ^[0-9]+$ ]] || threshold=0
+    if [ "$threshold" -eq 0 ]; then
+      INSTANCE_STALL_COUNT[$id]=0
+    elif [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then
       INSTANCE_STALL_COUNT[$id]=0
       INSTANCE_LAST_HASH[$id]=""
     elif [ "$proc_age" -ge "$SCREEN_DELAY" ]; then
@@ -7879,7 +10286,6 @@ while true; do
           if [ "${INSTANCE_FIRST_FRAME_SEEN[$id]:-no}" = "yes" ]; then
             INSTANCE_STALL_COUNT[$id]=$((INSTANCE_STALL_COUNT[$id] + 1))
             INSTANCE_HEALTHY_SINCE[$id]=0
-            threshold="${INSTANCE_STALL_THRESHOLD[$id]:-$STALL_RETRIES}"
             log_instance "$id" "screen unchanged ${INSTANCE_STALL_COUNT[$id]}/${threshold}"
           else
             debug_instance "$id" "screen unchanged but no first frame yet — stall counter held at 0"
@@ -7905,7 +10311,8 @@ while true; do
 
     # 6. decide whether to restart
     threshold="${INSTANCE_STALL_THRESHOLD[$id]:-$STALL_RETRIES}"
-    if [ "${INSTANCE_STALL_COUNT[$id]}" -ge "$threshold" ]; then
+    [[ "$threshold" =~ ^[0-9]+$ ]] || threshold=0
+    if [ "$threshold" -gt 0 ] && [ "${INSTANCE_STALL_COUNT[$id]}" -ge "$threshold" ]; then
       log_instance "$id" "screen appears frozen — restarting"
       # Reactive safety net for the chrome+Frigate-Birdseye MSE freeze:
       # if we're on that instance shape and the shim isn't already
@@ -7925,11 +10332,29 @@ while true; do
       continue
     fi
   done
-  write_runtime_state || true
+  fi
+  [ "$state_dirty" = "yes" ] && { write_runtime_state || true; }
   if [ -n "${NOTIFY_SOCKET:-}" ] && command -v systemd-notify >/dev/null 2>&1; then
     systemd-notify WATCHDOG=1 2>/dev/null || true
   fi
+  # Decouple sleep to the earliest due timer (health, playlist rotation, remote sync)
+  # so rotations fire on schedule without accelerating grim/ffprobe health checks.
+  now=$(date +%s)
+  next_wake=$next_health_due
+  for _wid in "${INSTANCES[@]}"; do
+    if _instance_playlist_active "$_wid" \
+       && [ "${INSTANCE_NEXT_ROTATE[$_wid]:-0}" -gt 0 ] \
+       && [ "${INSTANCE_NEXT_ROTATE[$_wid]}" -lt "$next_wake" ]; then
+      next_wake="${INSTANCE_NEXT_ROTATE[$_wid]}"
+    fi
+  done
+  if [ "$next_remote_due" -gt 0 ] && [ "$next_remote_due" -lt "$next_wake" ]; then
+    next_wake=$next_remote_due
+  fi
+  sleep_s=$((next_wake - now))
+  [ "$sleep_s" -lt 1 ] && sleep_s=1
+  [ "$sleep_s" -gt "$HEALTH_INTERVAL" ] && sleep_s=$HEALTH_INTERVAL
   # SIGHUP delivered during sleep makes sleep exit non-zero; swallow it so
   # `set -e` doesn't treat the interrupted wait as a hard error.
-  sleep "$HEALTH_INTERVAL" || true
+  sleep "$sleep_s" || true
 done

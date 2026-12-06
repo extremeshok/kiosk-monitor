@@ -4,6 +4,139 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.16.0] — 2026-12-06
+
+### Added
+
+- **Multi-URL / Dashboard Playlist Rotation (`URL_LIST`, `URL_ROTATE_INTERVAL`, `URL_LIST_2`, `URL_ROTATE_INTERVAL_2`)**:
+  - Added per-instance pipe-delimited (`|`) playlist URLs (also honoring
+    `URL_LIST2` / `URL_ROTATE_INTERVAL2` aliases) that rotate Chromium slides
+    in-place via loopback-only Chrome DevTools Protocol (`Page.navigate`)
+    using a pure Python 3 stdlib RFC-6455 WebSocket client
+    (`_chrome_cdp_navigate()` reading `<PROFILE_ROOT>/chromium-<id>/DevToolsActivePort`, 5 s
+    timeout, zero browser restarts, zero extra `pip`/`apt` dependencies).
+  - Decoupled watchdog main-loop wakeups (`min(next_health_due,
+    next_rotate_due, next_remote_due)`) so playlist intervals fire on time
+    without accelerating `grim` or `ffprobe` health checks.
+  - Pre-probes candidate slides via `health_check_instance()` to skip
+    temporarily unreachable targets (trying alternate slides at launch before
+    falling back to the waiting page, holding the current view if all slides
+    are down), resets pixel-freeze counters cleanly on each transition, falls
+    back to a clean restart if CDP navigation fails, scopes Frigate extension
+    injection strictly to verified Frigate origins in mixed playlists,
+    surfaces `active_url`, `playlist_index`, and `playlist_total` in
+    `--status` and `--status --json`, and warns in `--doctor` when
+    `URL_ROTATE_INTERVAL > HEALTH_INTERVAL * STALL_RETRIES`.
+- **Safe Pull-Based Remote Config Sync (`REMOTE_CONFIG_URL`, `REMOTE_CONFIG_INTERVAL`, `REMOTE_CONFIG_AUTH_FILE`, `REMOTE_CONFIG_SHA256`, `REMOTE_CONFIG_ALLOW_INSECURE_HTTP`)**:
+  - Added a local-only fleet sync control plane supporting `{hostname}`
+    expansion (sanitized from `hostname -s`), conditional polling with
+    `ETag`/`If-None-Match` and `Last-Modified`/`If-Modified-Since`
+    (`304 Not Modified` no-op), canonical SHA-256 deduplication of effective
+    allowlisted settings to prevent unnecessary display reloads, subshell
+    `validate_runtime_config()` pre-validation before rollout, atomic `0600`
+    cache storage in `${PROFILE_PERSIST_ROOT}/remote-config.{cache,etag,meta}`,
+    and offline cold-boot fallback to the cached snapshot.
+  - Added strict Python 3 stdlib parser (`_parse_remote_config()`) accepting
+    flat `KEY=VALUE` literal syntax or flat JSON objects (max 64 KiB, UTF-8,
+    no NUL bytes), enforcing a 39-key display/playlist/timing allowlist, and
+    reporting sync status in `--status`, `--status --json`, and `--doctor`.
+- **Unified Multi-NVR `--discover-streams` & `--doctor` Diagnostics**:
+  - Added `--api-key`, `--api-key-file`, and `UNIFI_PROTECT_API_KEY` support
+    to `--discover-streams`.
+  - Expanded `--discover-streams` auto-probe across **standalone go2rtc**
+    (`/api/streams` + `/api/config` parsing live `rtsp.listen` and
+    `api.base_path`, printing RTSP URLs alongside `stream.html` single-camera
+    and auto-sized multi-camera WebRTC/MSE grid URLs), **MediaMTX**
+    (`/v3/paths/list` + `/v3/config/global/get` printing RTSP, WebRTC kiosk
+    `?controls=false&muted=true&autoplay=true`, HLS fallback, and a `:9997`
+    `api: yes` hint), **Viseron** (`/api/v1/cameras` printing `/live` and
+    camera IDs), and **UniFi Protect Integration API**
+    (`/proxy/protect/integration/v1/cameras` + `/rtsps-stream` printing raw
+    `rtsps://` and VLC-ready `rtsp://<host>:7447/<token>` URLs).
+  - Added `--doctor` `[warn]` hint when a `MODE=vlc` URL uses UniFi Protect's
+    `rtsps://...:7441/...?enableSrtp` format, explaining how to convert it to
+    plain `rtsp://<host>:7447/<token>`.
+- **Authenticated WebUI Reachability & Static Signage Support**:
+  - Added `HEALTH_ACCEPT_AUTH_REQUIRED` (default `true`) so HTTP `401` and
+    `403` responses count as reachable during `MODE=chrome` HTTP health
+    checks, supporting authenticated NVR and dashboard WebUIs (UniFi Protect,
+    Blue Iris UI3, Scrypted, Viseron, Grafana).
+  - Enabled `STALL_RETRIES=0` and `VLC_STALL_RETRIES=0` to cleanly disable
+    pixel-freeze restarts for static signage posters and low-change views.
+- **TUI Quick-Start Presets & Interactive `--install` Onboarding**:
+  - Added **Quick-Start Presets** (`_tui_presets_menu()`) to `sudo kiosk-monitor`
+    (`--configure`) with 10 templates (Frigate NVR, Home Assistant, UniFi
+    Protect Live View / RTSP with automatic `rtsps://:7441?enableSrtp`
+    normalization, go2rtc Multi-Camera Grid / RTSP, MediaMTX WebRTC / RTSP,
+    Blue Iris UI3, Viseron / Scrypted NVR, Grafana / Uptime Kuma NOC TV,
+    Rotating Signage Playlist, and Remote-Managed Fleet Kiosk), alongside TUI
+    editors for playlists and remote config sync.
+  - Interactive TTY `--install` invocations without `--url`/`--url2` (and
+    without existing config, `--no-start`, or `--no-interactive`) now offer
+    to open `--configure` right after install; piped and automated installs
+    stay non-interactive (added `--no-interactive` option).
+- **Documentation**:
+  - Added [`docs/unifi-protect-guide.md`](docs/unifi-protect-guide.md),
+    [`docs/nvr-guide.md`](docs/nvr-guide.md), and
+    [`docs/remote-config-signage.md`](docs/remote-config-signage.md), and
+    updated [`README.md`](README.md) and [`docs/recipes.md`](docs/recipes.md).
+
+### Changed
+
+- Tightened `is_frigate_url()` so direct heuristic matching covers only
+  unmistakable Frigate Birdseye patterns (`/#birdseye`, `/?birdseye`,
+  `/?group=birdseye`); weak candidates (`?group=*`, `*frigate*`, `*:5000`,
+  `*:8971`) now require cached unauthenticated origin verification against
+  Frigate's API (`/api/auth/first_time_login`, `/api/version`, `/api/config`)
+  so Blue Iris UI3 (`ui3.htm?group=...`), Grafana, and other `:5000`/`:8971`
+  apps never receive Frigate extension injection or credential POSTs.
+- Synced `kiosk-monitor.conf.sample`, `kiosk-monitor.bash-completion`,
+  `usage()`, `reset_config_defaults()`, `normalize_config_values()`,
+  `write_effective_config_file()`, `--status`, `--status --json`, and
+  `--doctor` with all `6.16.0` keys and flags.
+
+### Fixed
+
+- Fixed `_frigate_api_get()` so explicitly empty credentials never fall back
+  to `FRIGATE_USER`/`FRIGATE_PASSWORD` during unauthenticated origin probes.
+- Fixed `normalize_config_values()` and `instance_runtime_verdict()` so
+  `STALL_RETRIES=0` and `VLC_STALL_RETRIES=0` are preserved instead of
+  clamped to `1` and never report false `stalling` verdicts in `--status`.
+- Fixed authenticated NVR and dashboard WebUIs returning HTTP `401`/`403` to
+  unauthenticated `curl` health probes from restart-looping Chromium while
+  holding a live browser session.
+
+### Security
+
+- **Zero-shell-execution remote config boundary**: Remote payloads are never
+  Bash-`source`d or `eval`'d and never write to root-owned
+  `/etc/kiosk-monitor/kiosk-monitor.conf`. `_parse_remote_config()` hard-denies
+  all keys outside the 39-key allowlist (blocking `SESSION_READY_CMD`,
+  `CHROMIUM_BIN`, `VLC_BIN`, `CHROME_EXTRA_ARGS`, `VLC_EXTRA_ARGS`,
+  `BASE_URL`, `INSTALL_DIR`, `SERVICE_*`, `GUI_USER`, `PROFILE_*`,
+  `FRIGATE_USER`/`PASSWORD`/`CREDENTIALS_FILE`/`MATCH_PATTERN`/`EXTENSION_DIR`,
+  `IGNORE_TLS_ERRORS`, `DEVTOOLS_*`, `LOG`, `LOCK_FILE`, `STATE_FILE`, and
+  `REMOTE_CONFIG_*`), rejects shell expansions (`$(`, `${`, backticks) and
+  unquoted metacharacters, enforces strict URL schemes (`http(s)://` for
+  Chrome; `rtsp(s)/rtmp(s)/http(s)/udp://` for VLC; blocks `file://`,
+  `javascript:`, `chrome://`, `data:`, control chars, and leading `-`),
+  defaults to HTTPS-only (`--proto =https --proto-redir =https`, never
+  inheriting `IGNORE_TLS_ERRORS=true`), and supports `REMOTE_CONFIG_SHA256`
+  digest pinning plus stdin-passed `REMOTE_CONFIG_AUTH_FILE`.
+- **Loopback-only internal CDP**: Automatic playlist rotation launches
+  Chromium with `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`
+  without `--remote-allow-origins=*`, and the Python stdlib WebSocket client
+  omits the `Origin` header so untrusted page scripts cannot hijack localhost
+  CDP.
+- **URL credential redaction & CLI argument hygiene**: Added
+  `_redact_url_credentials()`, `_redact_url_list()`, and `_url_is_safe_arg()`
+  to redact `user:pass@` userinfo and sensitive query parameters (`api_key`,
+  `token`, `password`, `secret`, etc.) across watchdog logs, waiting-page
+  HTML, `STATE_FILE`, `--status`, `--status --json`, and `--doctor`, pass
+  `--` before URLs in `curl`, `ffprobe`, Chromium, and VLC, and send
+  `--discover-streams` API keys and Basic Auth headers strictly via
+  `curl -K -` stdin rather than process argv.
+
 ## [6.15.0] — 2026-12-06
 
 ### Added

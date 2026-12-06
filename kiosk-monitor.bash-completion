@@ -9,12 +9,12 @@ _kiosk_monitor() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local actions="--install --update --remove --configure --reconfig --reconfigure --status --doctor --discover-streams --logs --run --help --version --config"
-    local install_opts="--url --url2 --mode --mode2 --output --output2 --gui-user --user --no-start --skip-apt --chrome-via-jsmpeg --no-chrome-via-jsmpeg --auto-chrome-via-jsmpeg --base-url --browser --config"
+    local install_opts="--url --url2 --mode --mode2 --output --output2 --gui-user --user --no-start --no-interactive --skip-apt --chrome-via-jsmpeg --no-chrome-via-jsmpeg --auto-chrome-via-jsmpeg --base-url --browser --config"
     local update_opts="--check --local --force --skip-apt --base-url --gui-user --user --mode --browser --no-restart --config"
     local remove_opts="--purge --config"
     local run_opts="--debug --config"
     local status_opts="--json --config"
-    local discover_opts="--rtsp-port --user --password --insecure -k --config"
+    local discover_opts="--rtsp-port --user --password --api-key --api-key-file --insecure -k --config"
     local logs_opts="--follow --no-follow --lines --all"
     local modes="chrome vlc"
 
@@ -29,7 +29,7 @@ _kiosk_monitor() {
         --output|--output2)
             COMPREPLY=( $(compgen -W "HDMI-A-1 HDMI-A-2 DP-1 DP-2" -- "$cur") )
             return 0 ;;
-        --config)
+        --config|--api-key-file)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0 ;;
         --lines)
@@ -38,7 +38,7 @@ _kiosk_monitor() {
         --rtsp-port)
             COMPREPLY=( $(compgen -W "8554 30060" -- "$cur") )
             return 0 ;;
-        --url|--url2|--base-url|--user|--password)
+        --url|--url2|--base-url|--user|--password|--api-key)
             return 0 ;;
     esac
 

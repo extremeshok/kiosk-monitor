@@ -4,12 +4,12 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/extremeshok/kiosk-monitor?style=flat-square&color=10b981)](https://github.com/extremeshok/kiosk-monitor/releases/latest)
 [![ShellCheck](https://img.shields.io/github/actions/workflow/status/extremeshok/kiosk-monitor/shellcheck.yml?branch=main&label=shellcheck&style=flat-square)](https://github.com/extremeshok/kiosk-monitor/actions/workflows/shellcheck.yml)
-[![Tests](https://img.shields.io/github/actions/workflow/status/extremeshok/kiosk-monitor/integration.yml?branch=main&label=tests%20%28579%29&style=flat-square)](https://github.com/extremeshok/kiosk-monitor/actions/workflows/integration.yml)
+[![Tests](https://img.shields.io/github/actions/workflow/status/extremeshok/kiosk-monitor/integration.yml?branch=main&label=tests&style=flat-square)](https://github.com/extremeshok/kiosk-monitor/actions/workflows/integration.yml)
 [![License](https://img.shields.io/github/license/extremeshok/kiosk-monitor?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Raspberry%20Pi%20OS-trixie%20%28Wayland%20%2B%20X11%29-c51a4a?style=flat-square&logo=raspberrypi&logoColor=white)](#requirements)
 
 **Turn any Raspberry Pi into a zero-maintenance, self-healing 24/7 kiosk across one or two HDMI displays.**<br>
-Built for **Frigate NVR**, **Home Assistant**, **Grafana / Uptime Kuma**, **RTSP / IP camera walls**, and **digital signage** — on stock Raspberry Pi OS (Wayland `labwc` first, X11 fallback retained).
+Built for **Frigate NVR**, **UniFi Protect**, **go2rtc / MediaMTX / Blue Iris / Viseron / Scrypted**, **Home Assistant**, **Grafana / Uptime Kuma**, and **fleet digital signage** — on stock Raspberry Pi OS (Wayland `labwc` first, X11 fallback retained).
 
 [Quick Install](#quick-install) · [Recipes & Guides](#guides--recipes) · [Why kiosk-monitor?](#why-kiosk-monitor) · [Interactive TUI](#interactive-configuration) · [Configuration](#configuration--etckiosk-monitorkiosk-monitorconf) · [Discussions](https://github.com/extremeshok/kiosk-monitor/discussions)
 
@@ -24,8 +24,11 @@ A three-line `chromium --kiosk` autostart script works until the first network h
 ## Guides & Recipes
 
 - [**Frigate NVR Kiosk Guide**](docs/frigate-kiosk-guide.md) — Frigate 0.14–0.18+ routes (`/#birdseye`, `/?group=...`), MSE-freeze JSMpeg bypass, authenticated HTTPS (`:8971`), frameless walls, and `--discover-streams`.
+- [**UniFi Protect Viewport Guide**](docs/unifi-protect-guide.md) — Raspberry Pi 4/5 Viewport alternative with Integration API discovery (`--api-key-file`), hardware-decoded VLC RTSP (`:7447`), Chromium Live View, and dual-HDMI layouts.
+- [**Multi-NVR & Streaming Guide**](docs/nvr-guide.md) — setup and `--discover-streams` for **go2rtc** (`stream.html` multi-camera grids), **MediaMTX**, **Blue Iris UI3**, **Viseron**, **Scrypted NVR**, Agent DVR, ZoneMinder, and Moonfire NVR.
 - [**Home Assistant Wall Dashboard Guide**](docs/home-assistant-guide.md) — full-screen Lovelace panels, overnight screen blanking, memory limits, and live kiosk health + RAM sensors inside Home Assistant via `--status --json`.
-- [**Ready-to-Use Recipes**](docs/recipes.md) — copy-paste configs for **Frigate**, **Home Assistant**, **Dual-HDMI RTSP / UniFi Protect / Blue Iris / Scrypted**, **Grafana / NOC TVs**, and **portrait digital signage**.
+- [**Digital Signage, Playlists & Remote Fleet Config Guide**](docs/remote-config-signage.md) — zero-flicker CDP playlist rotation (`URL_LIST`), static-poster `STALL_RETRIES=0`, and safe pull-based HTTPS fleet sync (`REMOTE_CONFIG_URL` with strict 39-key allowlist).
+- [**Ready-to-Use Recipes**](docs/recipes.md) — copy-paste configs for Frigate, Home Assistant, UniFi Protect / multi-NVR RTSP walls, Grafana / NOC TVs, rotating playlists, and fleet signage.
 
 ## Why kiosk-monitor?
 
@@ -35,12 +38,14 @@ A three-line `chromium --kiosk` autostart script works until the first network h
 | Wayland (`labwc`) + X11 support | **Both** | Manual | X11 / legacy-heavy | Varies |
 | Independent **dual-HDMI** supervision | **Yes** (placement-verified) | Broken on Wayland | Single display | Single display |
 | **Chromium + native HW VLC RTSP** on one Pi | **Yes** | Manual | Browser only | Browser only |
-| **Pixel-based freeze detection** per monitor | **Yes** (`grim` / `import`) | No (PID stays alive) | No | No |
+| **Pixel-based freeze detection** per monitor | **Yes** (`grim` / `import`; `0` opt-out) | No (PID stays alive) | No | No |
 | Dead RTSP & bare-desktop (`no-window`) recovery | **Yes** (`ffprobe` + toplevel probe) | No | No | No |
+| Zero-flicker **playlist rotation** (loopback CDP) | **Yes** (`URL_LIST`) | No | No | Partial |
+| Safe pull-based **remote fleet config** (allowlisted) | **Yes** (`{hostname}` + ETag) | No | No | Varies |
 | Chromium **memory-leak RSS guard** + daily recycle | **Yes** | No (OOM hangs SSH) | No | No |
 | Scheduled screen power (`wlopm` / DPMS, layout-safe) | **Yes** | Manual | Manual | Partial |
-| Frigate 0.14–0.18+ helper (JSMpeg shim, `:8971` auth, frameless) | **Built-in** | No | No | No |
-| Interactive TUI + `--doctor` + `--status --json` | **Yes** | No | Web config | Config / MQTT |
+| Multi-NVR `--discover-streams` & Frigate 0.14–0.18+ helper | **Built-in** | No | No | No |
+| Interactive TUI (10 presets) + `--doctor` + `--status --json` | **Yes** | No | Web config | Config / MQTT |
 
 ## How it works
 
@@ -84,7 +89,7 @@ The installer:
 2. Installs the script to `/usr/local/bin/kiosk-monitor` (and installs bash completion).
 3. Creates `/etc/kiosk-monitor/kiosk-monitor.conf` (and `.sample`).
 4. Writes `/etc/systemd/system/kiosk-monitor.service` with `ExecStart=/usr/local/bin/kiosk-monitor --run` and the detected `User=`, `XDG_RUNTIME_DIR=`, `WAYLAND_DISPLAY=` (plus `MemoryMax=` / `OOMPolicy=continue` when `SERVICE_MEMORY_MAX` is set).
-5. Enables and starts the service (pass `--no-start` to configure first).
+5. Enables and starts the service (pass `--no-start` to configure first; on an interactive TTY without `--url`/`--url2`, offers to launch the TUI with Quick-Start Presets — pass `--no-interactive` for unattended installs).
 
 ### Day-to-day commands
 Running `kiosk-monitor` from an interactive terminal with no arguments opens the configuration TUI (pre-loaded with `/etc/kiosk-monitor/kiosk-monitor.conf`). Non-interactive callers (systemd, cron, scripts) must pass an explicit subcommand such as `--run`.
@@ -102,8 +107,10 @@ sudo kiosk-monitor --remove [--purge]          # remove binaries; --purge also d
 sudo kiosk-monitor --reconfig                  # re-write kiosk-monitor.conf with every supported option (alias: --reconfigure)
 kiosk-monitor --status [--json]                # show instance config, live runtime health + RSS, and service status
 kiosk-monitor --doctor                         # read-only environment, Frigate, labwc rc.xml, and stream diagnostics
-kiosk-monitor --discover-streams URL [--rtsp-port PORT] [--user USER] [--password PASS] [--insecure]
-                                               # probe Frigate or go2rtc, print WebUI views + RTSP stream URLs
+kiosk-monitor --discover-streams URL [--rtsp-port PORT] [--user USER] [--password PASS] \
+                                     [--api-key KEY | --api-key-file PATH] [--insecure]
+                                               # probe Frigate, go2rtc, MediaMTX, Viseron, or UniFi Protect
+                                               # and print WebUI views + RTSP stream URLs
 kiosk-monitor --version
 ```
 
@@ -119,7 +126,7 @@ Global options accepted before or after any subcommand:
 
 ![kiosk-monitor TUI walkthrough](docs/media/kiosk-monitor-demo.gif)
 
-Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu covers both display instances, `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Discover Streams** (pick either a Frigate WebUI view for Chromium or an RTSP stream for VLC), timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
+Run `sudo kiosk-monitor` on the Pi with no arguments for a menu-driven editor — no hand-editing `kiosk-monitor.conf` required. The menu includes **10 Quick-Start Presets** (Frigate NVR, Home Assistant, UniFi Protect, go2rtc, MediaMTX, Blue Iris UI3, Viseron / Scrypted, Grafana / NOC TV, Rotating Signage Playlist, and Remote-Managed Fleet), both display instances (including `URL_LIST` playlists), `GUI_USER`, the Frigate helper (frameless mode, auth, `CHROME_VIA_JSMPEG`), **Remote config sync**, **Discover Streams**, timing / memory limits / display schedules, logging, `--doctor`, and **the systemd service itself** (install, enable on boot, start, stop, restart, tail logs). Save + Apply stays in the menu; Save + Exit leaves it.
 
 | Main menu | Service submenu |
 | --- | --- |
@@ -140,6 +147,9 @@ See [**docs/media/README.md**](docs/media/README.md) for how these screenshots a
 - **Wayland (`labwc`) first, X11 fallback retained** — auto-detects the active compositor and routes fullscreen windows cleanly, verifying real Wayland window-to-output placement via `zwlr_foreign_toplevel_manager_v1` and auto-healing broken `labwc` `rc.xml` files.
 - **Per-monitor pixel freeze detection** — captures each output independently (`grim` on Wayland; `import`/`maim`/`xwd` on X11) so a freeze on one display restarts only that display.
 - **Dead-stream & blank-screen recovery** — probes HTTP/HTTPS targets and VLC `rtsp://` streams (`ffprobe`), detects windowless VLC retry loops (`no-window`), and uses debounced `/sys/class/drm` hotplug detection (`OUTPUT_MISS_GRACE`).
+- **Zero-flicker playlist rotation** — `URL_LIST` / `URL_ROTATE_INTERVAL` (and `URL_LIST_2` / `URL_ROTATE_INTERVAL_2`) cycle Chromium dashboards or signage slides in-place over loopback-only CDP (`Page.navigate`) without browser restarts or `<iframe>` CSP failures, skipping unreachable slides and supporting `STALL_RETRIES=0` for static posters.
+- **Safe pull-based remote fleet config** — `REMOTE_CONFIG_URL` (supporting `{hostname}`, ETag `304` no-op, offline cache fallback, auth header files, and optional SHA-256 pinning) overlays a strict 39-key allowlist from flat `KEY=VALUE` or JSON without shell-sourcing remote payloads or touching `/etc/kiosk-monitor/kiosk-monitor.conf`.
+- **Multi-NVR discovery & auth-safe probing** — `--discover-streams` auto-detects Frigate, standalone go2rtc (including `stream.html` multi-camera grids), MediaMTX, Viseron, and UniFi Protect (`--api-key-file`); `HEALTH_ACCEPT_AUTH_REQUIRED=true` prevents HTTP 401/403 restart loops on authenticated WebUIs; URL credentials and query tokens are redacted across logs, `--status`, `--doctor`, and the waiting page.
 - **Waiting page on offline boot** — displays a clean local status page that polls the target in-browser and redirects automatically the instant the server comes online.
 
 ### Stability, Power & Telemetry
@@ -185,9 +195,13 @@ Edit (or run `sudo kiosk-monitor`) and apply with `sudo systemctl reload kiosk-m
 | --- | --- | --- |
 | `MODE` | `chrome` or `vlc` for instance 1 | `chrome` |
 | `URL` | Target page or stream for instance 1 | `http://frigate.local:5000/#birdseye` |
+| `URL_LIST` | Optional pipe-delimited (`\|`) playlist URLs for Chrome CDP rotation on instance 1 | *(empty)* |
+| `URL_ROTATE_INTERVAL` | Seconds between playlist slides on instance 1 (`0` = disabled) | `0` |
 | `OUTPUT` | Output name (e.g. `HDMI-A-1`); blank → auto | *(auto)* |
 | `MODE2` | `chrome`, `vlc`, or blank to disable instance 2 | *(disabled)* |
 | `URL2` | Target for instance 2 | *(empty)* |
+| `URL_LIST_2` | Optional pipe-delimited (`\|`) playlist URLs for Chrome CDP rotation on instance 2 | *(empty)* |
+| `URL_ROTATE_INTERVAL_2` | Seconds between playlist slides on instance 2 (`0` = disabled) | `0` |
 | `OUTPUT2` | Output name for instance 2; blank → auto | *(auto)* |
 | `GUI_USER` | Desktop user; blank → auto-detect | *(auto)* |
 | `FORCE_RESOLUTION` / `FORCE_RESOLUTION_2` | Force output mode (e.g. `1920x1080` or `1920x1080@60`). Applied via `wlr-randr` / `xrandr` at startup and hotplug; skipped when already matching to avoid fighting `kanshi`. | *(blank)* |
@@ -236,10 +250,11 @@ VLC (`MODE=vlc`):
 | `HEALTH_INTERVAL` | Watchdog loop interval (seconds) | `30` |
 | `HEALTH_CONNECT_TIMEOUT` | curl connect timeout per probe (seconds) | `3` |
 | `HEALTH_TOTAL_TIMEOUT` | curl max time per probe (seconds) | `8` |
+| `HEALTH_ACCEPT_AUTH_REQUIRED` | Treat HTTP `401`/`403` as reachable for authenticated NVR/dashboard WebUIs | `true` |
 | `HEALTH_RETRIES` | Consecutive failed health probes before restart | `6` |
 | `HEALTH_RTSP` | Probe VLC `rtsp://` sources with `ffprobe` every tick (`auto`/`true`/`false`; skipped while window is confirmed mapped) | `auto` |
-| `STALL_RETRIES` | Identical-frame hashes before restart (Chromium) | `3` |
-| `VLC_STALL_RETRIES` | Identical-frame hashes before restart (VLC) | `20` |
+| `STALL_RETRIES` | Identical-frame hashes before restart (Chromium; `0` disables pixel-freeze restarts for static signage) | `3` |
+| `VLC_STALL_RETRIES` | Identical-frame hashes before restart (VLC; `0` disables) | `20` |
 | `OUTPUT_MISS_GRACE` | Consecutive missed display polls before pausing an instance | `3` |
 | `WAYLAND_REROUTE_GRACE` | Seconds after each (re)launch to re-assert labwc routing each tick (`0` disables) | `60` |
 | `WAYLAND_REROUTE_SETTLE_TICKS` | Extra labwc re-route nudges in the post-launch settle | `3` |
@@ -264,6 +279,17 @@ VLC (`MODE=vlc`):
 | `DISPLAY_OFF_AT` | Local 24h `HH:MM` to blank output(s) via `wlopm` (Wayland) or `xset dpms` (X11) (e.g. `"22:00"`) | *(blank)* |
 | `DISPLAY_ON_AT` | Local 24h `HH:MM` to wake output(s) (e.g. `"07:00"`; both `DISPLAY_OFF_AT` and `DISPLAY_ON_AT` required) | *(blank)* |
 | `SERVICE_MEMORY_MAX` | Optional systemd `MemoryMax=` cap (e.g. `"2G"`); also writes `OOMPolicy=continue` on `--install`/`--update` | *(blank)* |
+
+### Pull-based remote config sync (local-only control plane)
+See [**docs/remote-config-signage.md**](docs/remote-config-signage.md) for payload formats (`KEY=VALUE` and JSON), offline cache behavior, and the full 39-key allowlist vs. local-only denylist.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `REMOTE_CONFIG_URL` | HTTPS URL to flat `KEY=VALUE` or JSON overlay (supports `{hostname}` expanded from `hostname -s`; blank disables) | *(blank)* |
+| `REMOTE_CONFIG_INTERVAL` | Seconds between conditional ETag polls (`0` = boot/`SIGHUP` only; minimum `60`) | `300` |
+| `REMOTE_CONFIG_AUTH_FILE` | Optional `0600` file with HTTP header lines (e.g. `Authorization: Bearer ...`), passed to `curl` over stdin | *(blank)* |
+| `REMOTE_CONFIG_SHA256` | Optional pinned 64-char hex SHA-256 digest of the remote payload | *(blank)* |
+| `REMOTE_CONFIG_ALLOW_INSECURE_HTTP` | `true` permits plain `http://` remote config URLs (default enforces HTTPS-only and never inherits `IGNORE_TLS_ERRORS`) | `false` |
 
 ### Boot readiness
 | Variable | Description | Default |
@@ -314,7 +340,9 @@ The generated systemd unit (`/etc/systemd/system/kiosk-monitor.service`) uses `T
 
 ## Troubleshooting & FAQ
 
-- **Static dashboard keeps restarting every 90 seconds?** Pixel freeze detection expects something on screen to move (clock, live camera, metric chart). Either add a clock tile or raise `STALL_RETRIES` (e.g. `STALL_RETRIES=120`) in `kiosk-monitor.conf`.
+- **Static dashboard or signage poster keeps restarting every 90 seconds?** Pixel freeze detection expects something on screen to move (clock, live camera, metric chart). Either add a clock tile, set `STALL_RETRIES=0` to disable pixel-freeze restarts cleanly, or raise `STALL_RETRIES` (e.g. `STALL_RETRIES=120`) in `kiosk-monitor.conf`.
+- **Authenticated NVR / dashboard WebUI (UniFi Protect, Blue Iris UI3, Scrypted, Grafana) restarts every ~3 minutes?** Confirm `HEALTH_ACCEPT_AUTH_REQUIRED=true` (default in v6.16.0+) so HTTP `401`/`403` health probes treat the server as reachable while Chromium holds its session cookie.
+- **UniFi Protect VLC stream fails with `rtsps://...:7441/...?enableSrtp`?** Switch to plain `rtsp://<console>:7447/<token>` (drop `?enableSrtp`) or run `kiosk-monitor --discover-streams https://<console> --api-key-file /etc/kiosk-monitor/protect.key --insecure`. See [**docs/unifi-protect-guide.md**](docs/unifi-protect-guide.md).
 - **Chromium leaks RAM over days of uptime?** Set `INSTANCE_MAX_MEM_MB=1536` and/or `RESTART_SCHEDULE="04:00"` (plus optional `SERVICE_MEMORY_MAX="2G"`). For Frigate Birdseye, keep `CHROME_VIA_JSMPEG=auto` so Chromium avoids MSE buffer growth.
 - **Frigate shows "All Cameras" instead of Birdseye?** Frigate 0.14–0.18 uses `/#birdseye` (or `/?group=<Name>`), not `/?Birdseye` or `/birdseye`. Run `kiosk-monitor --discover-streams http://<frigate>:5000` to print valid WebUI URLs and RTSP streams.
 - **Self-signed HTTPS dashboard (e.g. Frigate port `8971` or local Grafana)?** Set `IGNORE_TLS_ERRORS=true` (and `FRIGATE_CREDENTIALS_FILE` for authenticated Frigate).
@@ -344,4 +372,4 @@ The generated systemd unit (`/etc/systemd/system/kiosk-monitor.service`) uses `T
 
 - **Questions, recipes & wall-monitor setups**: Join [GitHub Discussions](https://github.com/extremeshok/kiosk-monitor/discussions).
 - **Bugs & feature requests**: Open an [Issue](https://github.com/extremeshok/kiosk-monitor/issues/new/choose) with `--doctor` and `--status` output.
-- **Pull requests**: See [CONTRIBUTING.md](CONTRIBUTING.md) (579 offline tests, `shellcheck -x -S warning`).
+- **Pull requests**: See [CONTRIBUTING.md](CONTRIBUTING.md) (offline test suite, `shellcheck -x -S warning`).
