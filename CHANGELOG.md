@@ -4,6 +4,69 @@ All notable changes to kiosk-monitor are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.19.0] — 2027-01-01
+
+### Added
+
+- **Single-Pass YUV/Chroma Corrupt-Video Detection (`CORRUPT_DETECT`, `CORRUPT_RETRIES`)**:
+  - Reuses the existing per-tick PPM capture inside `_capture_output_ppm` /
+    `_analyze_ppm_frame` / `capture_output_frame` (keeping
+    `capture_output_hash` stdout pure SHA-256 hex for compatibility) with a
+    pure Python 3 stdlib adaptive odd-stride full-frame scanner handling both
+    8-bit and ImageMagick Q16 16-bit P6 PPMs (~2–5 ms at 1080p/4K, ~24 KiB
+    peak Python RAM).
+  - Detects both dual-polarity YUV420p FIFO byte-offset desyncs (neon green +
+    magenta/pink) and BT.601/BT.709 zero-buffer green screens using
+    out-of-gamut clamping and 2×2-quadrant spread so natural lawns, stuck
+    IR-cut cameras, single bad camera tiles, and UI/signage colors do not
+    false-positive.
+  - Scoped via `CORRUPT_DETECT=auto|true|false` (`auto` enables for VLC and
+    active Frigate Chrome views, respecting mixed playlists and popup
+    navigation) and `CORRUPT_RETRIES=3` (`0` disables); added both keys to
+    the remote-config allowlist (now **41 keys**), `kiosk-monitor.conf.sample`,
+    and the TUI Timing submenu.
+  - Added non-blocking delayed relaunch (`INSTANCE_RELAUNCH_AT`, 3 s flush
+    pause for VLC `rtsp://`/`rtsps://` corrupt recoveries) and escalating
+    corrupt-restart cooldowns (`5 min → 15 min → 30 min`) to prevent
+    bare-desktop restart storms on multi-viewport upstream desyncs.
+  - Exposed `STATE_<id>_CORRUPT`, `corrupt-video` and `restarting` verdicts,
+    `corrupt_count` in `--status`, `--status --json`, and the MQTT bridge
+    state payload, `corrupt_detect`/`corrupt_retries` in `--status --json`
+    `limits`, and the `corrupt_stream` `ALERT_WEBHOOK` event.
+- **Companion Server-Side Frigate Watchdog (`contrib/frigate-birdseye-watchdog.sh`)**:
+  - Added a hardened root/container-side watchdog for Frigate hosts serving
+    `birdseye.restream: true` to multiple RTSP viewports (exact container-name
+    matching, `0700` state dir with symlink checks, `flock`, 2-sample
+    confirmation, 15-min cooldown, `--dry-run`, and default 3 s `s6-svc`
+    `go2rtc` recycle with zero Frigate downtime or lost recordings).
+  - Documented `/tmp/cache/birdseye` FIFO desync diagnosis and recovery in
+    [`docs/frigate-kiosk-guide.md`](docs/frigate-kiosk-guide.md), and added
+    `contrib/*.sh` to `bash -n` and `shellcheck` in CI workflows.
+
+### Fixed
+
+- **Skip `HEALTH_RTSP` `ffprobe` when Wayland confirms the VLC window is mapped**:
+  - `health_check_instance` now skips invoking `ffprobe` when
+    `INSTANCE_WINDOW_ABSENT[$id]` is `"no"` (unless explicitly forced by
+    `wait_for_url_ready_instance`), removing redundant RTSP sessions every
+    tick and fixing a latent bug where mapped probe failures prevented
+    `INSTANCE_HEALTHY_SINCE` / `CLEAN_RESET` from arming.
+- **Fix `_doctor_check_frigate` blind spot on VLC-only Birdseye rigs**:
+  - VLC-only kiosks targeting `rtsp*://<host>[:port]/birdseye` now probe the
+    Frigate HTTP API for version, `idle_heartbeat_fps`, and multi-viewport
+    FIFO desync guidance.
+- **Fix X11 `maim` capture tempfile permissions under root**:
+  - Stream `maim -f ppm` to stdout instead of passing a root-owned `0600`
+    tempfile path, preventing `EACCES` under Debian 13 `fs.protected_regular=2`.
+- **Harden alert webhook config escaping, state parsing & symlink checks**:
+  - Strip C0/DEL control characters in `_curl_cfg_escape` and sanitize
+    `event`/`msg` in `_send_alert_webhook`; preserve `ALERT_LAST_SENT` across
+    remote-cache reloads; harden `_state_get` against `=` truncation; add
+    symlink guards when reading `STATE_FILE` in `--status` and `--status --json`;
+    fix cold-boot `INSTANCE_IS_FRIGATE` latching for non-birdseye Frigate URLs.
+- **CI**: Merged Dependabot PRs #9 (`actions/upload-pages-artifact` 5.0.1) and
+  #10 (`softprops/action-gh-release` 3.1.1).
+
 ## [6.18.0] — 2026-12-06
 
 ### Added

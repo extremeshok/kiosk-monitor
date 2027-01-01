@@ -164,7 +164,7 @@ RESTART_SCHEDULE="04:00"
 
 ## 7. Fleet-Managed Signage with Safe Remote Config Sync
 
-Pull display, playlist, and schedule updates from a central HTTPS server or Git repo (with per-Pi `{hostname}` expansion, ETag `304` no-op, offline cache fallback, and a strict 39-key allowlist that blocks remote command execution):
+Pull display, playlist, and schedule updates from a central HTTPS server or Git repo (with per-Pi `{hostname}` expansion, ETag `304` no-op, offline cache fallback, and a strict 41-key allowlist that blocks remote command execution):
 
 ```bash
 MODE="chrome"

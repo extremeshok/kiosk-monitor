@@ -138,14 +138,20 @@ HEALTH_TOTAL_TIMEOUT=8
 HEALTH_ACCEPT_AUTH_REQUIRED=true # treat HTTP 401/403 as reachable (authenticated NVR/dashboard WebUIs)
 HEALTH_RETRIES=6                # failed health probes before restarting
 HEALTH_RTSP=auto                # probe vlc rtsp:// sources with ffprobe each tick
-                                #   (auto = when ffprobe is installed). Catches a
-                                #   dead stream that VLC's --loop retries forever
-                                #   with no window — screen shows bare desktop
-                                #   while process liveness reads healthy
+                                #   (auto = when ffprobe is installed; skipped
+                                #   while Wayland confirms the window is mapped).
+                                #   Catches a dead stream that VLC's --loop retries
+                                #   forever with no window — screen shows bare
+                                #   desktop while process liveness reads healthy
 STALL_RETRIES=3                 # identical-frame hashes before restarting chrome (0 = disable for static signage)
 VLC_STALL_RETRIES=20            # identical-frame hashes before restarting vlc (0 = disable)
                                 #   (a live camera/birdseye can be static for
                                 #    minutes; lower => faster freeze recovery)
+CORRUPT_DETECT=auto             # YUV/chroma corruption detector (auto | true | false)
+                                #   auto = enabled for VLC and active Frigate Chrome views;
+                                #   reuses the per-tick PPM capture (BT.601/BT.709 safe,
+                                #   2x2-quadrant spread ignores single bad camera tiles)
+CORRUPT_RETRIES=3               # consecutive corrupt-color frames before recovery (0 = disable)
 OUTPUT_MISS_GRACE=3             # consecutive missed display polls before pausing
                                 #   an instance (× HEALTH_INTERVAL seconds);
                                 #   debounces transient wlr-randr false-negatives

@@ -265,7 +265,7 @@ runcmd:
   - kiosk-monitor --install --gui-user pi --no-interactive --skip-apt
 ```
 
-*(For remote payload formats — strict `KEY=VALUE` or flat JSON — SHA-256 pinning, and the 39-key allowlist security model, see [docs/remote-config-signage.md](remote-config-signage.md).)*
+*(For remote payload formats — strict `KEY=VALUE` or flat JSON — SHA-256 pinning, and the 41-key allowlist security model, see [docs/remote-config-signage.md](remote-config-signage.md).)*
 
 ---
 

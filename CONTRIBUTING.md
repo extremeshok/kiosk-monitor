@@ -7,8 +7,8 @@ Thanks for your interest in improving kiosk-monitor.
 1. Fork the repo and create a topic branch.
 2. Keep PRs small and focused; one change per PR.
 3. Run local checks before pushing:
-   - `bash -n kiosk-monitor.sh kiosk-monitor.conf.sample kiosk-monitor.bash-completion tests/*.sh` — syntax
-   - `shellcheck -x -S warning kiosk-monitor.sh kiosk-monitor.bash-completion tests/*.sh` — lint (zero findings expected at warning+ level)
+   - `bash -n kiosk-monitor.sh kiosk-monitor.conf.sample kiosk-monitor.bash-completion contrib/*.sh tests/*.sh` — syntax
+   - `shellcheck -x -S warning kiosk-monitor.sh kiosk-monitor.bash-completion contrib/*.sh tests/*.sh` — lint (zero findings expected at warning+ level)
    - `./tests/run.sh` — bash test harness (all offline; requires `python3`)
 4. Keep docs (`README.md`, `kiosk-monitor.conf.sample`, `docs/`, `CHANGELOG.md`) in sync with behaviour visible to users.
 5. GitHub Actions runs the same checks (plus embedded Python syntax validation); ensure they pass before requesting review.
@@ -35,7 +35,7 @@ VERBOSE=1 ./tests/run.sh             # show every PASS line
 ./tests/run.sh test_url_*.sh         # subset (passes globs through)
 ```
 
-Verified on macOS arm64 (workstation) and Raspberry Pi 5 aarch64 / Raspberry Pi OS trixie (production target): 20 test files, 1,374 assertions as of v6.18.0.
+Verified on macOS arm64 (workstation) and Raspberry Pi 5 aarch64 / Raspberry Pi OS trixie (production target): 21 test files, 1,458 assertions as of v6.19.0.
 
 ## Reporting Issues & Discussions
 

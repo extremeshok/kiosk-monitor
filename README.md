@@ -27,7 +27,7 @@ A three-line `chromium --kiosk` autostart script works until the first network h
 - [**UniFi Protect Viewport Guide**](docs/unifi-protect-guide.md) — Raspberry Pi 4/5 Viewport alternative with Integration API discovery (`--api-key-file`), hardware-decoded VLC RTSP (`:7447`), Chromium Live View, and dual-HDMI layouts.
 - [**Multi-NVR & Streaming Guide**](docs/nvr-guide.md) — setup and `--discover-streams` for **go2rtc** (`stream.html` multi-camera grids), **MediaMTX**, **Blue Iris UI3**, **Viseron**, **Scrypted NVR**, Agent DVR, ZoneMinder, and Moonfire NVR.
 - [**Home Assistant Wall Dashboard Guide**](docs/home-assistant-guide.md) — zero-YAML **Home Assistant MQTT Auto-Discovery** (native status/RAM sensors, motion-triggered `wlopm` display switch, restart/next-slide buttons, doorbell camera popups with auto-return), full-screen Lovelace panels, and SSH `--status --json` fallback.
-- [**Digital Signage, Playlists & Remote Fleet Config Guide**](docs/remote-config-signage.md) — zero-flicker CDP playlist rotation (`URL_LIST`), static-poster `STALL_RETRIES=0`, and safe pull-based HTTPS fleet sync (`REMOTE_CONFIG_URL` with strict 39-key allowlist).
+- [**Digital Signage, Playlists & Remote Fleet Config Guide**](docs/remote-config-signage.md) — zero-flicker CDP playlist rotation (`URL_LIST`), static-poster `STALL_RETRIES=0`, and safe pull-based HTTPS fleet sync (`REMOTE_CONFIG_URL` with strict 41-key allowlist).
 - [**Zero-SSH Raspberry Pi Imager & `cloud-init` Guide**](docs/cloud-init.md) — flash pre-configured Raspberry Pi OS trixie SD cards for Frigate, Home Assistant, dual-HDMI RTSP, or `{hostname}` fleets without ever opening SSH.
 - [**Ready-to-Use Recipes**](docs/recipes.md) — copy-paste configs for Frigate, Home Assistant, UniFi Protect / multi-NVR RTSP walls, Grafana / NOC TVs, rotating playlists, and fleet signage.
 
@@ -169,17 +169,17 @@ See [**docs/media/README.md**](docs/media/README.md) for how these screenshots a
 ### Display & Supervision
 - **Chromium and/or VLC across 1–2 HDMI displays** — mix and match independently (e.g. Chromium dashboard on HDMI 1 + hardware-decoded VLC RTSP stream on HDMI 2).
 - **Wayland (`labwc`) first, X11 fallback retained** — auto-detects the active compositor and routes fullscreen windows cleanly, verifying real Wayland window-to-output placement via `zwlr_foreign_toplevel_manager_v1` and auto-healing broken `labwc` `rc.xml` files.
-- **Per-monitor pixel freeze detection** — captures each output independently (`grim` on Wayland; `import`/`maim`/`xwd` on X11) so a freeze on one display restarts only that display.
-- **Dead-stream & blank-screen recovery** — probes HTTP/HTTPS targets and VLC `rtsp://` streams (`ffprobe`), detects windowless VLC retry loops (`no-window`), and uses debounced `/sys/class/drm` hotplug detection (`OUTPUT_MISS_GRACE`).
+- **Per-monitor pixel freeze & corrupt-video detection** — captures each output independently (`grim` on Wayland; `import`/`maim`/`xwd` on X11) in a single pass to catch frozen frames and YUV/chroma corruption (BT.601/BT.709 zero-buffer green screens and rawvideo FIFO byte-desync, using 2×2-quadrant spread with escalating restart cooldown).
+- **Dead-stream & blank-screen recovery** — probes HTTP/HTTPS targets and VLC `rtsp://` streams (`ffprobe`, skipped while Wayland confirms the window is mapped), detects windowless VLC retry loops (`no-window`), and uses debounced `/sys/class/drm` hotplug detection (`OUTPUT_MISS_GRACE`).
 - **Zero-flicker playlist rotation** — `URL_LIST` / `URL_ROTATE_INTERVAL` (and `URL_LIST_2` / `URL_ROTATE_INTERVAL_2`) cycle Chromium dashboards or signage slides in-place over loopback-only CDP (`Page.navigate`) without browser restarts or `<iframe>` CSP failures, skipping unreachable slides and supporting `STALL_RETRIES=0` for static posters.
-- **Safe pull-based remote fleet config** — `REMOTE_CONFIG_URL` (supporting `{hostname}`, ETag `304` no-op, offline cache fallback, auth header files, and optional SHA-256 pinning) overlays a strict 39-key allowlist from flat `KEY=VALUE` or JSON without shell-sourcing remote payloads or touching `/etc/kiosk-monitor/kiosk-monitor.conf`.
+- **Safe pull-based remote fleet config** — `REMOTE_CONFIG_URL` (supporting `{hostname}`, ETag `304` no-op, offline cache fallback, auth header files, and optional SHA-256 pinning) overlays a strict 41-key allowlist from flat `KEY=VALUE` or JSON without shell-sourcing remote payloads or touching `/etc/kiosk-monitor/kiosk-monitor.conf`.
 - **Multi-NVR discovery & auth-safe probing** — `--discover-streams` auto-detects Frigate, standalone go2rtc (including `stream.html` multi-camera grids), MediaMTX, Viseron, and UniFi Protect (`--api-key-file`); `HEALTH_ACCEPT_AUTH_REQUIRED=true` prevents HTTP 401/403 restart loops on authenticated WebUIs; URL credentials and query tokens are redacted across logs, `--status`, `--doctor`, and the waiting page.
 - **Waiting page on offline boot** — displays a clean local status page that polls the target in-browser and redirects automatically the instant the server comes online.
 
 ### Stability, Power & Telemetry
 - **Home Assistant MQTT Auto-Discovery & Remote Control** — pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` packages; off when `MQTT_HOST` is blank) registers a native HA device with per-display Status & Memory sensors, a motion-triggered **Display Power** switch (`wlopm` / DPMS), **Restart** & **Next Slide** buttons, and **doorbell / person-detection live camera popups** (`cmd/navigate` over loopback CDP with automatic return to your dashboard). See [**docs/home-assistant-guide.md**](docs/home-assistant-guide.md).
 - **Direct CLI remote control & live screenshots** — `--display on|off`, `--next [1|2|all]`, `--navigate [1|2] URL [--duration SEC]`, and `--screenshot [1|2] [-o PATH]` deliver sub-second display power control, playlist advances, timed URL popups, and atomic `0600` PNG captures over SSH, `cron`, Home Assistant `shell_command`, or Stream Deck without needing MQTT.
-- **Alert Webhooks (`ALERT_WEBHOOK_*`)** — non-blocking, per-`(instance, event)` rate-limited fault alerts to **ntfy**, **Discord**, **Slack**, or generic **JSON** endpoints (`ALERT_WEBHOOK_FORMAT=auto|json|ntfy|discord|slack`) on restart-storm backoff, OOM restarts, sustained HDMI disconnects, dead RTSP / `no-window`, and pixel-freeze restarts. Local-only (hard-denied in `REMOTE_CONFIG_URL`), HTTPS-enforced by default, with `0600` auth headers passed over stdin (`--max-redirs 0`).
+- **Alert Webhooks (`ALERT_WEBHOOK_*`)** — non-blocking, per-`(instance, event)` rate-limited fault alerts to **ntfy**, **Discord**, **Slack**, or generic **JSON** endpoints (`ALERT_WEBHOOK_FORMAT=auto|json|ntfy|discord|slack`) on restart-storm backoff, OOM restarts, sustained HDMI disconnects, dead RTSP / `no-window`, corrupt video (`corrupt_stream`), and pixel-freeze restarts. Local-only (hard-denied in `REMOTE_CONFIG_URL`), HTTPS-enforced by default, with `0600` auth headers passed over stdin (`--max-redirs 0`).
 - **OOM & memory-leak guard** — `INSTANCE_MAX_MEM_MB` monitors each instance's `/proc` process-tree RSS and cleanly restarts only the leaking browser before the kernel OOM-killer can hang SSH; `SERVICE_MEMORY_MAX` adds optional systemd `MemoryMax=` + `OOMPolicy=continue`.
 - **Scheduled daily recycle & display power** — `RESTART_SCHEDULE="04:00"` recycles displays cleanly (staggered on dual-HDMI); `DISPLAY_OFF_AT` / `DISPLAY_ON_AT` powers screens off overnight via `wlopm` (preserving Wayland layout) or `xset dpms` without false alarms.
 - **Hardware video decode preserved** — merges distro Chromium flags (`/etc/chromium.d/*`) with modern `AcceleratedVideo*` and `Vaapi*` features, disables kiosk background throttling/autoplay pauses, passes `--no-memcheck` on low-RAM boards, and hardens VLC live RTSP playback (`--rtsp-tcp`, `--clock-jitter=0`, `--clock-synchro=0`).
@@ -282,6 +282,8 @@ VLC (`MODE=vlc`):
 | `HEALTH_RTSP` | Probe VLC `rtsp://` sources with `ffprobe` every tick (`auto`/`true`/`false`; skipped while window is confirmed mapped) | `auto` |
 | `STALL_RETRIES` | Identical-frame hashes before restart (Chromium; `0` disables pixel-freeze restarts for static signage) | `3` |
 | `VLC_STALL_RETRIES` | Identical-frame hashes before restart (VLC; `0` disables) | `20` |
+| `CORRUPT_DETECT` | YUV/chroma corruption detector (`auto`/`true`/`false`; `auto` enables for VLC and active Frigate Chrome views) | `auto` |
+| `CORRUPT_RETRIES` | Consecutive corrupt-color frames before recovery (`0` disables; VLC RTSP uses a 3 s non-blocking flush + escalating cooldown) | `3` |
 | `OUTPUT_MISS_GRACE` | Consecutive missed display polls before pausing an instance | `3` |
 | `WAYLAND_REROUTE_GRACE` | Seconds after each (re)launch to re-assert labwc routing each tick (`0` disables) | `60` |
 | `WAYLAND_REROUTE_SETTLE_TICKS` | Extra labwc re-route nudges in the post-launch settle | `3` |
@@ -308,7 +310,7 @@ VLC (`MODE=vlc`):
 | `SERVICE_MEMORY_MAX` | Optional systemd `MemoryMax=` cap (e.g. `"2G"`); also writes `OOMPolicy=continue` on `--install`/`--update` | *(blank)* |
 
 ### Pull-based remote config sync (local-only control plane)
-See [**docs/remote-config-signage.md**](docs/remote-config-signage.md) for payload formats (`KEY=VALUE` and JSON), offline cache behavior, and the full 39-key allowlist vs. local-only denylist.
+See [**docs/remote-config-signage.md**](docs/remote-config-signage.md) for payload formats (`KEY=VALUE` and JSON), offline cache behavior, and the full 41-key allowlist vs. local-only denylist.
 
 | Variable | Description | Default |
 | --- | --- | --- |
@@ -338,7 +340,7 @@ Pure Python 3 stdlib MQTT 3.1.1 bridge (zero extra `pip`/`apt` dependencies). Al
 | `MQTT_NAVIGATE_ALLOWED_HOSTS` | Optional comma-separated exact hostname/IP allowlist for `cmd/navigate` (e.g. `frigate.local,192.168.1.50`) | *(blank)* |
 
 ### Alert Webhooks (`ALERT_*`, local-only)
-Non-blocking fault notifications fired asynchronously on restart-storm `backoff`, `oom` restarts, sustained `output_disconnected`, `no_window`, `dead_rtsp`, and pixel `freeze` restarts. All 5 `ALERT_*` keys are local-only (hard-denied in `REMOTE_CONFIG_URL` payloads) and never inherit `IGNORE_TLS_ERRORS`.
+Non-blocking fault notifications fired asynchronously on restart-storm `backoff`, `oom` restarts, sustained `output_disconnected`, `no_window`, `dead_rtsp`, `corrupt_stream`, and pixel `freeze` restarts. All 5 `ALERT_*` keys are local-only (hard-denied in `REMOTE_CONFIG_URL` payloads) and never inherit `IGNORE_TLS_ERRORS`.
 
 | Variable | Description | Default |
 | --- | --- | --- |

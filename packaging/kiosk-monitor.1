@@ -438,12 +438,18 @@ jitter buffer (ms), and
 .BR ffprobe (1)
 stream health probing.
 .TP
-.B HEALTH_INTERVAL\fR, \fBSTALL_RETRIES\fR, \fBVLC_STALL_RETRIES\fR, \fBHEALTH_RETRIES\fR, \fBSCREEN_DELAY
-Watchdog poll cadence and freeze/health restart thresholds.
+.B HEALTH_INTERVAL\fR, \fBSTALL_RETRIES\fR, \fBVLC_STALL_RETRIES\fR, \fBCORRUPT_DETECT\fR, \fBCORRUPT_RETRIES\fR, \fBHEALTH_RETRIES\fR, \fBSCREEN_DELAY
+Watchdog poll cadence, freeze/health restart thresholds, and single-pass
+YUV/chroma corruption detection
+.RB ( CORRUPT_DETECT=auto | true | false ,
+.BR CORRUPT_RETRIES=3 ).
 Set
 .B STALL_RETRIES=0
 for static signage that does not animate within
 .IR HEALTH_INTERVAL " * " STALL_RETRIES .
+Set
+.B CORRUPT_RETRIES=0
+to disable corrupt-color detection.
 .TP
 .B INSTANCE_MAX_MEM_MB\fR, \fBRESTART_SCHEDULE\fR, \fBDISPLAY_OFF_AT\fR, \fBDISPLAY_ON_AT\fR, \fBSERVICE_MEMORY_MAX
 Per-instance RSS leak guard (MiB), daily 24-hour recycle time
@@ -456,7 +462,7 @@ limit.
 Pull-based remote fleet config overlay (supports
 .B {hostname}
 expansion, ETag/Last-Modified conditional polling, offline cache fallback, and
-a strict 39-key allowlist that never shell-sources remote payloads).
+a strict 41-key allowlist that never shell-sources remote payloads).
 .TP
 .B MQTT_HOST\fR, \fBMQTT_PORT\fR, \fBMQTT_TLS\fR, \fBMQTT_USER\fR, \fBMQTT_PASSWORD_FILE\fR, \fBMQTT_ALLOW_COMMANDS\fR, \fBMQTT_ALLOW_NAVIGATE\fR, \fBMQTT_NAVIGATE_ALLOWED_HOSTS
 Optional local-only Home Assistant MQTT Auto-Discovery and remote control
@@ -490,7 +496,7 @@ and
 .B 0600
 auth header files passed over stdin with redirects disabled.
 Fires on restart-storm backoff, OOM restarts, sustained output disconnects,
-dead RTSP / no-window restarts, and pixel-freeze restarts.
+dead RTSP / no-window restarts, corrupt-video detections, and pixel-freeze restarts.
 .SH FILES
 .TP
 .I /usr/local/bin/kiosk-monitor

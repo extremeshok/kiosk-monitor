@@ -30,6 +30,9 @@ load_functions \
   write_waiting_page \
   resolve_chrome_launch_url \
   health_check_instance \
+  _capture_output_ppm \
+  _analyze_ppm_frame \
+  capture_output_frame \
   capture_output_hash \
   record_restart_instance \
   instance_runtime_verdict \

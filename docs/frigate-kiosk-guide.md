@@ -429,6 +429,48 @@ birdseye:
 `0.0–10.0`. `--doctor` warns automatically if you run VLC on RTSP
 birdseye while Frigate still has `idle_heartbeat_fps: 0`.)
 
+#### When Birdseye turns green/pink (YUV420p FIFO desync)
+
+With `birdseye.restream: true`, Frigate writes headerless raw `yuv420p`
+frames (`3.11 MB` at 1080p, far larger than Linux's 64 KiB pipe buffer)
+into `/tmp/cache/birdseye` and `go2rtc` reads them with `ffmpeg`. If a
+reader disconnects mid-frame and another client reconnects before
+Frigate hits `BrokenPipeError` and recreates the FIFO, `go2rtc` locks
+onto a shifted byte offset: luma (`Y`) bytes land in the chroma planes
+(`U`/`V`), turning the entire wall neon green and pink with a ghosted
+middle band.
+
+`kiosk-monitor` detects this automatically (`CORRUPT_DETECT=auto`,
+`CORRUPT_RETRIES=3`) inside the existing per-tick PPM capture — catching
+both dual-polarity YUV desyncs and BT.601/BT.709 zero-buffer green
+screens while requiring 2×2-quadrant spread so natural lawns, stuck
+IR-cut cameras, or a single broken tile never false-positive.
+
+- **Single kiosk on RTSP:** after `CORRUPT_RETRIES` hits, `kiosk-monitor`
+  fires a `corrupt_stream` alert webhook (if configured) and performs a
+  non-blocking 3 s stop/relaunch flush so `go2rtc` drops the producer and
+  Frigate recreates `/tmp/cache/birdseye`. If corruption persists across
+  restarts, restart cooldowns escalate (`5 min → 15 min → 30 min`) while
+  holding the verdict at `corrupt-video` so displays never flicker to the
+  desktop every few minutes.
+- **Multiple kiosks sharing one Frigate `/birdseye` RTSP stream:**
+  restarting one Pi leaves the other Pi subscribed, so `go2rtc`'s
+  consumer refcount never hits `0` and the wedged producer stays alive.
+  Deploy [`contrib/frigate-birdseye-watchdog.sh`](../contrib/frigate-birdseye-watchdog.sh)
+  on the Frigate host (e.g., via root `cron` every minute or a systemd
+  timer, stored on a persistent dataset on TrueNAS SCALE):
+
+  ```bash
+  # Example root crontab entry (checks every minute, 15-min cooldown,
+  # 3 s s6 go2rtc recycle with zero Frigate downtime or lost recordings):
+  * * * * * /path/to/frigate-birdseye-watchdog.sh --container frigate
+  ```
+
+  Test safely first with `--dry-run`. For Podman, Kubernetes, or custom
+  setups, pass `--recovery-cmd "..."` (or switch viewports to
+  `MODE="chrome"` with `CHROME_VIA_JSMPEG=true`, which uses Frigate's
+  private JSMpeg pipe instead of `/tmp/cache/birdseye`).
+
 #### Why the obvious "manual go2rtc.streams entry" doesn't work
 
 If you keep `birdseye.restream: false` and add a manual

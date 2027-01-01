@@ -181,9 +181,9 @@ RESTART_SCHEDULE="04:00"
 
 ## Security Model: Allowlist vs. Local-Only Denylist
 
-Because `/etc/kiosk-monitor/kiosk-monitor.conf` is root-owned and sourced during administrative commands (`--update`, `--configure`, `--reconfig`), remote config sync enforces strict privilege separation: the runtime daemon never writes `/etc/kiosk-monitor/kiosk-monitor.conf`, never executes remote content as shell, and applies **only** the 39 allowlisted display/playlist/timing keys below.
+Because `/etc/kiosk-monitor/kiosk-monitor.conf` is root-owned and sourced during administrative commands (`--update`, `--configure`, `--reconfig`), remote config sync enforces strict privilege separation: the runtime daemon never writes `/etc/kiosk-monitor/kiosk-monitor.conf`, never executes remote content as shell, and applies **only** the 41 allowlisted display/playlist/timing keys below.
 
-### Allowlisted remote keys (39 keys)
+### Allowlisted remote keys (41 keys)
 
 | Category | Allowed keys |
 | --- | --- |
@@ -192,11 +192,11 @@ Because `/etc/kiosk-monitor/kiosk-monitor.conf` is root-owned and sourced during
 | **Playlists** | `URL_LIST`, `URL_LIST_2`, `URL_ROTATE_INTERVAL`, `URL_ROTATE_INTERVAL_2` |
 | **Chromium & Frigate UI** | `CHROME_SCALE`, `CHROME_VIA_JSMPEG`, `FRIGATE_BIRDSEYE_AUTO_FILL`, `FRIGATE_HIDE_CHROME`, `FRIGATE_BIRDSEYE_WIDTH`, `FRIGATE_BIRDSEYE_HEIGHT`, `FRIGATE_BIRDSEYE_MARGIN`, `FRIGATE_DARK_MODE`, `FRIGATE_THEME` |
 | **VLC playback** | `VLC_LOOP`, `VLC_NO_AUDIO`, `VLC_NETWORK_CACHING`, `VLC_RTSP_HARDENING`, `VLC_CLOCK_JITTER`, `VLC_CLOCK_SYNCHRO` |
-| **Watchdog, memory & schedules** | `HEALTH_INTERVAL`, `HEALTH_ACCEPT_AUTH_REQUIRED`, `STALL_RETRIES`, `VLC_STALL_RETRIES`, `HEALTH_RETRIES`, `SCREEN_DELAY`, `INSTANCE_MAX_MEM_MB`, `RESTART_SCHEDULE`, `DISPLAY_OFF_AT`, `DISPLAY_ON_AT` |
+| **Watchdog, memory & schedules** | `HEALTH_INTERVAL`, `HEALTH_ACCEPT_AUTH_REQUIRED`, `STALL_RETRIES`, `VLC_STALL_RETRIES`, `CORRUPT_DETECT`, `CORRUPT_RETRIES`, `HEALTH_RETRIES`, `SCREEN_DELAY`, `INSTANCE_MAX_MEM_MB`, `RESTART_SCHEDULE`, `DISPLAY_OFF_AT`, `DISPLAY_ON_AT` |
 
 ### Hard-denied local-only keys (rejected & logged if present remotely)
 
-Any key outside the 39-key allowlist is dropped and logged (`remote-config: rejected disallowed key '...'`). In particular, a remote endpoint can **never** modify:
+Any key outside the 41-key allowlist is dropped and logged (`remote-config: rejected disallowed key '...'`). In particular, a remote endpoint can **never** modify:
 
 - **Command / binary / argument execution:** `SESSION_READY_CMD`, `CHROMIUM_BIN`, `VLC_BIN`, `CHROME_EXTRA_ARGS`, `VLC_EXTRA_ARGS`
 - **Update & system paths / user boundaries:** `BASE_URL`, `INSTALL_DIR`, `SERVICE_PATH`, `SERVICE_MEMORY_MAX`, `GUI_USER`, `LOG`, `LOCK_FILE`, `STATE_FILE`, `PROFILE_ROOT`, `PROFILE_TMPFS`, `PROFILE_TMPFS_PATH`, `PROFILE_SYNC_BACK`, `PROFILE_TMPFS_PURGE`, `PROFILE_ARCHIVE`, `PROFILE_SYNC_INTERVAL`

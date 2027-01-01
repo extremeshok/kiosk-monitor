@@ -35,6 +35,9 @@ WAIT_FOR_RTSP_TIMEOUT=2
 FAKEBIN=$(mktemp -d)
 cat >"$FAKEBIN/ffprobe" <<'SHIM'
 #!/usr/bin/env bash
+if [ -n "${MOCK_FFPROBE_LOG:-}" ]; then
+  printf '%s\n' "$*" >> "$MOCK_FFPROBE_LOG"
+fi
 rc="${MOCK_FFPROBE_RC:-0}"
 if [ "$rc" -eq 0 ]; then
   out="${MOCK_FFPROBE_OUT-video}"
@@ -164,3 +167,34 @@ HEALTH_RTSP="auto"
 test_case "startup gate: vlc+http never gates (rc 0, instant)"
 assert_succeeds "vlc+http skipped" wait_for_url_ready_instance 2
 MOCK_FFPROBE_RC=0
+
+# --- mapped-window ffprobe skip ------------------------------------------
+test_case "vlc+rtsp: skips ffprobe when Wayland window is confirmed mapped"
+declare -A INSTANCE_WINDOW_ABSENT=( [1]="no" )
+MOCK_FFPROBE_LOG="$FAKEBIN/ffprobe.log"
+: > "$MOCK_FFPROBE_LOG"
+export MOCK_FFPROBE_LOG
+MOCK_FFPROBE_RC=1
+assert_succeeds "mapped window skips probe" health_check_instance 1
+assert_eq "0" "$(wc -l < "$MOCK_FFPROBE_LOG" | tr -d ' ')"
+
+test_case "vlc+rtsp: invokes ffprobe when window is absent"
+INSTANCE_WINDOW_ABSENT[1]="yes"
+: > "$MOCK_FFPROBE_LOG"
+assert_fails "absent window probes" health_check_instance 1
+assert_eq "1" "$(wc -l < "$MOCK_FFPROBE_LOG" | tr -d ' ')"
+
+test_case "vlc+rtsp: invokes ffprobe when window state is unknown"
+INSTANCE_WINDOW_ABSENT[1]=""
+: > "$MOCK_FFPROBE_LOG"
+assert_fails "unknown window probes" health_check_instance 1
+assert_eq "1" "$(wc -l < "$MOCK_FFPROBE_LOG" | tr -d ' ')"
+
+test_case "startup gate: forces ffprobe even if INSTANCE_WINDOW_ABSENT is stale 'no'"
+# shellcheck disable=SC2034 # consumed by health_check_instance
+INSTANCE_WINDOW_ABSENT[1]="no"
+: > "$MOCK_FFPROBE_LOG"
+MOCK_FFPROBE_RC=0
+assert_succeeds "startup gate forces probe" wait_for_url_ready_instance 1
+assert_eq "1" "$(wc -l < "$MOCK_FFPROBE_LOG" | tr -d ' ')"
+unset MOCK_FFPROBE_LOG

@@ -37,7 +37,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6.18.0"
+SCRIPT_VERSION="6.19.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 
 # ------------------------------------------------------------------
@@ -251,6 +251,10 @@ CLEAN_RESET="${CLEAN_RESET:-600}"
 # truly unchanging output) still catches a genuinely wedged decoder while no
 # longer firing on idle cameras. Set lower if you prefer faster freeze recovery.
 VLC_STALL_RETRIES="${VLC_STALL_RETRIES:-20}"
+# YUV/chroma corruption detection (e.g. rawvideo FIFO byte-offset desync or
+# BT.601/BT.709 zero-buffer green screens). Reuses the per-tick PPM capture.
+CORRUPT_DETECT="${CORRUPT_DETECT:-auto}"   # auto | true | false
+CORRUPT_RETRIES="${CORRUPT_RETRIES:-3}"    # consecutive corrupt frames before recovery (0 disables)
 # Source-of-truth health for VLC RTSP feeds. VLC with --loop never exits on a
 # dead stream — it retries the MRL forever with no window mapped, so process
 # liveness reads "healthy" while the output sits on bare desktop, and the
@@ -454,6 +458,8 @@ reset_config_defaults() {
   HEALTH_ACCEPT_AUTH_REQUIRED="true"
   STALL_RETRIES=3
   VLC_STALL_RETRIES=20
+  CORRUPT_DETECT="auto"
+  CORRUPT_RETRIES=3
   HEALTH_RETRIES=6
   HEALTH_RTSP="auto"
   RESTART_WINDOW=600
@@ -925,7 +931,7 @@ normalize_config_values() {
       ;;
   esac
 
-  for _var in CHROME_VIA_JSMPEG HEALTH_RTSP VLC_RTSP_HARDENING WAYLAND_CURSOR_ROUTING WAYLAND_PLACEMENT_VERIFY; do
+  for _var in CHROME_VIA_JSMPEG HEALTH_RTSP VLC_RTSP_HARDENING WAYLAND_CURSOR_ROUTING WAYLAND_PLACEMENT_VERIFY CORRUPT_DETECT; do
     _normalize_tristate_var "$_var"
   done
 
@@ -988,6 +994,7 @@ normalize_config_values() {
   _sanitize_uint_var HEALTH_RETRIES                  1 6
   _sanitize_uint_var STALL_RETRIES                   0 3
   _sanitize_uint_var VLC_STALL_RETRIES               0 20
+  _sanitize_uint_var CORRUPT_RETRIES                 0 3
   _sanitize_uint_var OUTPUT_MISS_GRACE               1 3
   _sanitize_uint_var RESTART_WINDOW                  1 600
   _sanitize_uint_var MAX_RESTARTS                    1 10
@@ -1118,6 +1125,14 @@ declare -A INSTANCE_OUTPUT=()
 declare -A INSTANCE_PID=()
 declare -A INSTANCE_LAST_HASH=()
 declare -A INSTANCE_STALL_COUNT=()
+declare -A INSTANCE_CORRUPT_COUNT=()
+declare -A INSTANCE_CORRUPT_STREAK=()
+declare -A INSTANCE_CORRUPT_COOLDOWN_UNTIL=()
+declare -A INSTANCE_RELAUNCH_AT=()
+CAPTURED_HASH=""
+CAPTURED_CORRUPT="no"
+CAPTURED_CORRUPT_DETAIL=""
+_CAPTURE_TMP=""
 declare -A INSTANCE_FAIL_COUNT=()
 declare -A INSTANCE_HEALTHY_SINCE=()
 declare -A INSTANCE_BACKOFF_UNTIL=()
@@ -3175,6 +3190,10 @@ _rotate_playlist_instance() {
     INSTANCE_ON_WAITING_PAGE[$id]="no"
     INSTANCE_LAST_HASH[$id]=""
     INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_CORRUPT_COUNT[$id]=0
+    INSTANCE_CORRUPT_STREAK[$id]=0
+    INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+    INSTANCE_RELAUNCH_AT[$id]=0
     INSTANCE_FAIL_COUNT[$id]=0
     INSTANCE_FIRST_FRAME_SEEN[$id]="no"
     INSTANCE_NEXT_ROTATE[$id]=$((now + interval))
@@ -3911,12 +3930,22 @@ instance_runtime_verdict() {
   if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ]; then printf 'display-off'; return; fi
   if [ "${INSTANCE_PAUSED[$id]:-no}" = "yes" ]; then printf 'output-disconnected'; return; fi
   if [ "${INSTANCE_BACKOFF_UNTIL[$id]:-0}" -gt 0 ] 2>/dev/null; then printf 'backoff'; return; fi
+  if declare -p INSTANCE_RELAUNCH_AT >/dev/null 2>&1 && [ "${INSTANCE_RELAUNCH_AT[$id]:-0}" -gt 0 ] 2>/dev/null; then
+    printf 'restarting'; return
+  fi
   if ! process_alive "${INSTANCE_PID[$id]:-}"; then printf 'process-down'; return; fi
   if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" = "yes" ]; then printf 'no-window'; return; fi
   local hret="${HEALTH_RETRIES:-6}"
   [[ "$hret" =~ ^[0-9]+$ ]] && [ "$hret" -ge 1 ] || hret=6
   if [ "$(( ${INSTANCE_FAIL_COUNT[$id]:-0} * 2 ))" -ge "$hret" ]; then printf 'source-unreachable'; return; fi
   if ! instance_placement_ok "$id"; then printf 'wrong-output'; return; fi
+  local cret="${CORRUPT_RETRIES:-3}" ccnt=0
+  [[ "$cret" =~ ^[0-9]+$ ]] || cret=3
+  if declare -p INSTANCE_CORRUPT_COUNT >/dev/null 2>&1; then
+    ccnt="${INSTANCE_CORRUPT_COUNT[$id]:-0}"
+  fi
+  [[ "$ccnt" =~ ^[0-9]+$ ]] || ccnt=0
+  if [ "$cret" -gt 0 ] && [ "$((ccnt * 2))" -ge "$cret" ]; then printf 'corrupt-video'; return; fi
   local sth="${INSTANCE_STALL_THRESHOLD[$id]:-${STALL_RETRIES:-3}}"
   [[ "$sth" =~ ^[0-9]+$ ]] || sth=3
   if [ "$sth" -gt 0 ] && [ "$(( ${INSTANCE_STALL_COUNT[$id]:-0} * 2 ))" -ge "$sth" ]; then printf 'stalling'; return; fi
@@ -4139,8 +4168,14 @@ write_runtime_state() {
       printf 'STATE_%s_TARGET=%s\n' "$id" "${INSTANCE_OUTPUT[$id]:-}"
       printf 'STATE_%s_ACTUAL=%s\n' "$id" "${INSTANCE_ACTUAL_OUTPUT[$id]:-unknown}"
       printf 'STATE_%s_WINDOW=%s\n' "$id" "$window"
+      local ccnt=0
+      if declare -p INSTANCE_CORRUPT_COUNT >/dev/null 2>&1; then
+        ccnt="${INSTANCE_CORRUPT_COUNT[$id]:-0}"
+      fi
+      [[ "$ccnt" =~ ^[0-9]+$ ]] || ccnt=0
       printf 'STATE_%s_HEALTH_FAILS=%s\n' "$id" "${INSTANCE_FAIL_COUNT[$id]:-0}"
       printf 'STATE_%s_STALL=%s\n' "$id" "${INSTANCE_STALL_COUNT[$id]:-0}"
+      printf 'STATE_%s_CORRUPT=%s\n' "$id" "$ccnt"
       printf 'STATE_%s_RSS_MB=%s\n' "$id" "${INSTANCE_RSS_MB[$id]:-0}"
       printf 'STATE_%s_ACTIVE_URL=%s\n' "$id" "$active_u"
       printf 'STATE_%s_PLAYLIST_INDEX=%s\n' "$id" "$((pl_idx + 1))"
@@ -4219,6 +4254,7 @@ probe_rtsp_url() {
 health_check_instance() {
   local id=$1
   local url="${2:-}"
+  local force_probe="${3:-}"
   if [ -z "$url" ]; then
     if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
       url="${INSTANCE_ACTIVE_URL[$id]}"
@@ -4237,6 +4273,12 @@ health_check_instance() {
     case "$url" in
       rtsp://*|rtsps://*)
         vlc_rtsp_health_enabled || return 0
+        if [ "$force_probe" != "force" ] \
+           && declare -p INSTANCE_WINDOW_ABSENT >/dev/null 2>&1 \
+           && [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" = "no" ]; then
+          debug_instance "$id" "RTSP probe skipped (window confirmed mapped)"
+          return 0
+        fi
         probe_rtsp_url "$url" && return 0
         log_instance "$id" "RTSP probe failed for $safe_url"
         return 1
@@ -4311,7 +4353,7 @@ wait_for_url_ready_instance() {
   local start now
   start=$(date +%s)
   while true; do
-    if health_check_instance "$id"; then
+    if health_check_instance "$id" "" "force"; then
       log_instance "$id" "Target $safe_url reachable — continuing."
       return 0
     fi
@@ -4325,19 +4367,60 @@ wait_for_url_ready_instance() {
   done
 }
 
-capture_output_hash() {
+_corrupt_cooldown_seconds() {
+  local streak=${1:-1}
+  [[ "$streak" =~ ^[0-9]+$ ]] || streak=1
+  if [ "$streak" -le 1 ]; then
+    printf '300\n'
+  elif [ "$streak" -eq 2 ]; then
+    printf '900\n'
+  else
+    printf '1800\n'
+  fi
+}
+
+_corrupt_detect_active_for_instance() {
   local id=$1
+  local cret="${CORRUPT_RETRIES:-3}"
+  [[ "$cret" =~ ^[0-9]+$ ]] && [ "$cret" -gt 0 ] || return 1
+  case "${CORRUPT_DETECT:-auto}" in
+    false) return 1 ;;
+    true)  return 0 ;;
+    auto)
+      [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] && return 0
+      if [ "${INSTANCE_MODE[$id]:-}" = "chrome" ]; then
+        local active_u="${INSTANCE_URL[$id]:-}"
+        if declare -p INSTANCE_ACTIVE_URL >/dev/null 2>&1 && [ -n "${INSTANCE_ACTIVE_URL[$id]:-}" ]; then
+          active_u="${INSTANCE_ACTIVE_URL[$id]}"
+        fi
+        if declare -F is_frigate_birdseye_url >/dev/null 2>&1 && is_frigate_birdseye_url "$active_u"; then
+          return 0
+        fi
+        if declare -F _frigate_extract_origin >/dev/null 2>&1 && declare -p _FRIGATE_ORIGIN_CACHE >/dev/null 2>&1; then
+          local origin
+          origin=$(_frigate_extract_origin "$active_u" 2>/dev/null || true)
+          if [ -n "$origin" ] && [ "${_FRIGATE_ORIGIN_CACHE[$origin]:-}" = "yes" ]; then
+            return 0
+          fi
+        fi
+        if [ "$active_u" = "${INSTANCE_URL[$id]:-}" ] \
+           && declare -p INSTANCE_IS_FRIGATE >/dev/null 2>&1 \
+           && [ "${INSTANCE_IS_FRIGATE[$id]:-}" = "yes" ]; then
+          return 0
+        fi
+      fi
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+_capture_output_ppm() {
+  local id=$1 tmp=$2
   local name="${INSTANCE_OUTPUT[$id]:-}"
-  local tmp
-  tmp=$(mktemp 2>/dev/null) || return 1
   if [ "${SESSION_TYPE:-}" = "x11" ]; then
-    # On dual-display X11 we want a per-output crop — hashing the whole
-    # root means motion on either display resets the freeze counter, so a
-    # freeze on one display is only detected when the other is also
-    # static. Prefer ImageMagick's `import` (or `maim`) to crop directly
-    # to the instance's output rectangle. Fall back to `xwd -root` if
-    # neither crop tool is installed; with a single output that fallback
-    # is fine, with two it's the original blind-spot behaviour.
+    # On dual-display X11 crop to the instance's output rectangle when
+    # imagemagick `import` or `maim` is available; fall back to `xwd -root`.
     local geo="" gx gy gw gh
     [ -n "$name" ] && geo="${OUTPUT_GEOMETRY[$name]:-}"
     if [ -n "$geo" ]; then
@@ -4355,7 +4438,7 @@ capture_output_hash() {
       fi
     fi
     if [ "$captured" = "no" ] && [ -n "$geo" ] && command -v maim >/dev/null 2>&1; then
-      if as_gui maim -g "${gw}x${gh}+${gx}+${gy}" -f ppm "$tmp" >/dev/null 2>&1 \
+      if as_gui maim -g "${gw}x${gh}+${gx}+${gy}" -f ppm >"$tmp" 2>/dev/null \
          && [ -s "$tmp" ]; then
         captured="yes"
       fi
@@ -4363,7 +4446,7 @@ capture_output_hash() {
     if [ "$captured" = "no" ]; then
       if ! as_gui xwd -silent -root -display "$DISPLAY" >"$tmp" 2>/dev/null; then
         debug_instance "$id" "xwd capture failed (DISPLAY=$DISPLAY)"
-        rm -f "$tmp"; return 1
+        return 1
       fi
       if [ -n "$geo" ] && [ "${#OUTPUTS_NAMES[@]}" -gt 1 ]; then
         debug_instance "$id" "X11 multi-monitor: install imagemagick or maim for per-output stall detection"
@@ -4375,18 +4458,31 @@ capture_output_hash() {
     cmd+=( -t ppm - )
     if ! "${cmd[@]}" >"$tmp" 2>/dev/null; then
       debug_instance "$id" "grim capture failed (output=$name)"
-      rm -f "$tmp"; return 1
+      return 1
     fi
   fi
-  local hash=""
-  hash=$(HASH_MODE="$SCREEN_SAMPLE_MODE" python3 - "$tmp" <<'PY' 2>/dev/null
+  [ -s "$tmp" ] || return 1
+  return 0
+}
+
+_analyze_ppm_frame() {
+  local tmp=$1 want_corrupt="${2:-0}"
+  local sample_mode="${SCREEN_SAMPLE_MODE:-sample}"
+  local sample_bytes="${SCREEN_SAMPLE_BYTES:-524288}"
+  local res=""
+  res=$(HASH_MODE="$sample_mode" CHECK_CORRUPT="$want_corrupt" python3 - "$tmp" <<'PY_PPM' 2>/dev/null
 import hashlib, os, sys
-MODE = os.environ.get("HASH_MODE","sample").strip().lower()
-if MODE not in ("sample","full"):
+
+MODE = os.environ.get("HASH_MODE", "sample").strip().lower()
+if MODE not in ("sample", "full"):
     MODE = "sample"
-def half_or_full(v): return v if MODE=="full" else (v//2 if v>1 else v)
-def hash_ppm(path):
-    with open(path,"rb") as fh:
+WANT_CORRUPT = os.environ.get("CHECK_CORRUPT", "0").strip() in ("1", "true", "yes")
+
+def half_or_full(v):
+    return v if MODE == "full" else (v // 2 if v > 1 else v)
+
+def analyze_ppm(path):
+    with open(path, "rb") as fh:
         magic = fh.read(2)
         if magic != b"P6":
             return None
@@ -4394,53 +4490,181 @@ def hash_ppm(path):
             tok = bytearray()
             while True:
                 ch = fh.read(1)
-                if not ch: return None
+                if not ch:
+                    return None
                 if ch == b"#":
-                    fh.readline(); continue
+                    fh.readline()
+                    continue
                 if ch in b" \t\r\n":
-                    if tok: return tok.decode("ascii")
+                    if tok:
+                        return tok.decode("ascii")
                     continue
                 tok.append(ch[0])
         # Netpbm P6: read_token() for maxval already consumed the single
         # mandatory whitespace delimiter before binary pixel data.
         wt = read_token(); ht = read_token(); mt = read_token()
-        if not wt or not ht or not mt: return None
+        if not wt or not ht or not mt:
+            return None
         w = int(wt); h = int(ht); mv = int(mt)
-        if w<=0 or h<=0: return None
-        bpc = 2 if mv>255 else 1
+        if w <= 0 or h <= 0 or mv <= 0:
+            return None
+        bpc = 2 if mv > 255 else 1
+        base = fh.tell()
+        row_bytes = w * 3 * bpc
+        if os.fstat(fh.fileno()).st_size < base + h * row_bytes:
+            return None
         rw = half_or_full(w); rh = half_or_full(h)
-        row_bytes = w*3*bpc; region = rw*3*bpc
+        region = rw * 3 * bpc
         hasher = hashlib.sha256()
-        for r in range(h):
+
+        check_chroma = WANT_CORRUPT and (mv in (255, 65535))
+        sx = 1 if w < 64 else (max(1, w // 200) | 1)
+        sy = 1 if h < 64 else (max(1, h // 112) | 1)
+        step = sx * 3 * bpc
+        off_g, off_b, h2 = bpc, 2 * bpc, h >> 1
+        q_cg = [0] * 4; q_sg = [0] * 4; q_mg = [0] * 4
+        q_sp = [0] * 4; q_mp = [0] * 4; q_tot = [0] * 4
+
+        def scan_row(row, qr):
+            rs = row[0::step]; gs = row[off_g::step]; bs = row[off_b::step]
+            n = len(rs); mid = n >> 1
+            for q, sl in ((qr, slice(0, mid)), (qr + 1, slice(mid, n))):
+                r_s = rs[sl]
+                if not r_s:
+                    continue
+                q_tot[q] += len(r_s)
+                cg = sg = mg = sp = mp = 0
+                for R, G, B in zip(r_s, gs[sl], bs[sl]):
+                    if G > R + 50:
+                        if G >= 70:
+                            if R <= 20 and B <= 20 and G - R >= 60 and G - B >= 60:
+                                cg += 1; sg += 1; mg += 1
+                            elif G - B > 50:
+                                if G > 80:
+                                    mg += 1
+                                if G >= 75 and G - R >= 75 and G - B >= 75:
+                                    sg += 1
+                    elif R > G + 45:
+                        if R > 100 and B > 100 and B - G > 45:
+                            mp += 1
+                            if R > 120 and B > 120 and R - G > 75 and B - G > 75:
+                                sp += 1
+                q_cg[q] += cg; q_sg[q] += sg; q_mg[q] += mg
+                q_sp[q] += sp; q_mp[q] += mp
+
+        for r in range(rh):
             row = fh.read(row_bytes)
-            if len(row) != row_bytes: return None
-            if r < rh:
-                hasher.update(row[:region])
-        return hasher.hexdigest()
-digest = hash_ppm(sys.argv[1])
-if digest is None:
+            if len(row) != row_bytes:
+                return None
+            hasher.update(row[:region])
+            if check_chroma and (r % sy == 0):
+                scan_row(row, 2 if r >= h2 else 0)
+
+        if check_chroma and rh < h:
+            first_bot = ((rh + sy - 1) // sy) * sy
+            for r in range(first_bot, h, sy):
+                fh.seek(base + r * row_bytes)
+                row = fh.read(row_bytes)
+                if len(row) != row_bytes:
+                    return None
+                scan_row(row, 2 if r >= h2 else 0)
+
+        digest = hasher.hexdigest()
+        if not WANT_CORRUPT:
+            return f"{digest}\t0\t"
+        if not check_chroma:
+            return f"{digest}\tskip\t"
+
+        tot = sum(q_tot)
+        if tot == 0:
+            return f"{digest}\tskip\t"
+        cg_p = 100.0 * sum(q_cg) / tot
+        sg_p = 100.0 * sum(q_sg) / tot
+        mg_p = 100.0 * sum(q_mg) / tot
+        sp_p = 100.0 * sum(q_sp) / tot
+        mp_p = 100.0 * sum(q_mp) / tot
+        active_q = sum(1 for t in q_tot if t > 0)
+        min_q = min(2, active_q)
+        q_dual_mod = sum(1 for q in range(4) if q_tot[q] and (100.0 * q_mg[q] / q_tot[q] >= 3.0 and 100.0 * q_mp[q] / q_tot[q] >= 3.0))
+        q_dual_str = sum(1 for q in range(4) if q_tot[q] and (100.0 * q_sg[q] / q_tot[q] >= 1.5 and 100.0 * q_sp[q] / q_tot[q] >= 1.5))
+        q_clip_g   = sum(1 for q in range(4) if q_tot[q] and (100.0 * q_cg[q] / q_tot[q] >= 10.0))
+        q_str_g    = sum(1 for q in range(4) if q_tot[q] and (100.0 * q_sg[q] / q_tot[q] >= 15.0))
+        r1 = (q_dual_mod >= min_q and mg_p >= 4.0 and mp_p >= 4.0) or (q_dual_str >= min_q and sg_p >= 2.0 and sp_p >= 2.0)
+        r2 = (cg_p >= 18.0 and q_clip_g >= min_q)
+        r3 = (sg_p >= 20.0 and cg_p >= 4.0 and q_str_g >= min_q)
+        corrupt = 1 if (r1 or r2 or r3) else 0
+        q_hit = max(q_dual_mod, q_dual_str, q_clip_g, q_str_g)
+        detail = f"cg:{cg_p:.1f}% sg:{sg_p:.1f}% sp:{sp_p:.1f}% mg:{mg_p:.1f}% mp:{mp_p:.1f}% q:{q_hit}/{active_q}"
+        return f"{digest}\t{corrupt}\t{detail}"
+
+out = analyze_ppm(sys.argv[1])
+if out is None:
     raise SystemExit(1)
-print(digest)
-PY
-) || hash=""
-  hash=$(printf '%s' "$hash" | tr -d '[:space:]')
-  if [ -z "$hash" ]; then
-    if [ "$SCREEN_SAMPLE_MODE" = "full" ]; then
-      hash=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}' || true)
-    else
-      hash=$(head -c "$SCREEN_SAMPLE_BYTES" "$tmp" 2>/dev/null | sha256sum | awk '{print $1}' || true)
-    fi
+print(out)
+PY_PPM
+  ) || res=""
+  if [ -n "$res" ]; then
+    printf '%s\n' "$res"
+    return 0
+  fi
+  local fallback_hash=""
+  if [ "$sample_mode" = "full" ]; then
+    fallback_hash=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}' || true)
+  else
+    fallback_hash=$(head -c "$sample_bytes" "$tmp" 2>/dev/null | sha256sum | awk '{print $1}' || true)
+  fi
+  [ -n "$fallback_hash" ] || return 1
+  printf '%s\tskip\t\n' "$fallback_hash"
+  return 0
+}
+
+capture_output_frame() {
+  local id=$1 want_corrupt="${2:-0}"
+  CAPTURED_HASH=""
+  CAPTURED_CORRUPT="no"
+  CAPTURED_CORRUPT_DETAIL=""
+  local tmp
+  tmp=$(mktemp 2>/dev/null) || return 1
+  _CAPTURE_TMP="$tmp"
+  if ! _capture_output_ppm "$id" "$tmp"; then
+    rm -f "$tmp"
+    _CAPTURE_TMP=""
+    return 1
+  fi
+  local line=""
+  if ! line=$(_analyze_ppm_frame "$tmp" "$want_corrupt"); then
+    rm -f "$tmp"
+    _CAPTURE_TMP=""
+    return 1
   fi
   rm -f "$tmp"
-  [ -n "$hash" ] || return 1
-  printf '%s\n' "$hash"
+  _CAPTURE_TMP=""
+  local _h="" _c="" _d=""
+  IFS=$'\t' read -r _h _c _d <<< "$line"
+  _h=$(printf '%s' "$_h" | tr -d '[:space:]')
+  [ -n "$_h" ] || return 1
+  CAPTURED_HASH="$_h"
+  CAPTURED_CORRUPT_DETAIL="${_d//$'\r'/}"
+  case "$_c" in
+    1)    CAPTURED_CORRUPT="yes" ;;
+    skip) CAPTURED_CORRUPT="skip" ;;
+    *)    CAPTURED_CORRUPT="no" ;;
+  esac
+  return 0
+}
+
+capture_output_hash() {
+  local id=$1
+  capture_output_frame "$id" 0 || return 1
+  [ -n "$CAPTURED_HASH" ] || return 1
+  printf '%s\n' "$CAPTURED_HASH"
 }
 
 # ======================================================================
 # Restart bookkeeping
 # ======================================================================
 record_restart_instance() {
-  local id=$1
+  local id=$1 relaunch_delay="${2:-0}"
   stop_instance "$id"
   local now; now=$(date +%s)
   local rlog="${INSTANCE_RESTART_LOG[$id]:-}"
@@ -4455,6 +4679,8 @@ record_restart_instance() {
   local count; count=$(printf '%s\n' "${INSTANCE_RESTART_LOG[$id]}" | wc -w)
   INSTANCE_LAST_HASH[$id]=""
   INSTANCE_STALL_COUNT[$id]=0
+  INSTANCE_CORRUPT_COUNT[$id]=0
+  INSTANCE_RELAUNCH_AT[$id]=0
   INSTANCE_FAIL_COUNT[$id]=0
   # Re-arm the connect-grace gate so the freshly-relaunched instance
   # gets the same "wait for first rendered frame" treatment as a
@@ -4472,6 +4698,10 @@ record_restart_instance() {
     return 0
   fi
   INSTANCE_BACKOFF_UNTIL[$id]=0
+  if [[ "$relaunch_delay" =~ ^[0-9]+$ ]] && [ "$relaunch_delay" -gt 0 ]; then
+    INSTANCE_RELAUNCH_AT[$id]=$((now + relaunch_delay))
+    return 0
+  fi
   refresh_outputs || true
   launch_instance "$id" || log_instance "$id" "relaunch failed; will retry"
 }
@@ -4488,6 +4718,10 @@ restart_instance() {
   fi
   INSTANCE_LAST_HASH[$id]=""
   INSTANCE_STALL_COUNT[$id]=0
+  INSTANCE_CORRUPT_COUNT[$id]=0
+  INSTANCE_CORRUPT_STREAK[$id]=0
+  INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+  INSTANCE_RELAUNCH_AT[$id]=0
   INSTANCE_FAIL_COUNT[$id]=0
   INSTANCE_FIRST_FRAME_SEEN[$id]="no"
   INSTANCE_HEALTHY_SINCE[$id]=0
@@ -4544,6 +4778,10 @@ setup_instances() {
     INSTANCE_PID[$id]=""
     INSTANCE_LAST_HASH[$id]=""
     INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_CORRUPT_COUNT[$id]=0
+    INSTANCE_CORRUPT_STREAK[$id]=0
+    INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+    INSTANCE_RELAUNCH_AT[$id]=0
     INSTANCE_FAIL_COUNT[$id]=0
     INSTANCE_FIRST_FRAME_SEEN[$id]="no"
     INSTANCE_HEALTHY_SINCE[$id]=0
@@ -5314,6 +5552,8 @@ EOF
     emit_config_line HEALTH_ACCEPT_AUTH_REQUIRED "${HEALTH_ACCEPT_AUTH_REQUIRED:-true}"
     emit_config_line STALL_RETRIES "${STALL_RETRIES:-3}"
     emit_config_line VLC_STALL_RETRIES "${VLC_STALL_RETRIES:-20}"
+    emit_config_line CORRUPT_DETECT "${CORRUPT_DETECT:-auto}"
+    emit_config_line CORRUPT_RETRIES "${CORRUPT_RETRIES:-3}"
     emit_config_line HEALTH_RETRIES "${HEALTH_RETRIES:-6}"
     emit_config_line HEALTH_RTSP "${HEALTH_RTSP:-auto}"
     emit_config_line WAIT_FOR_RTSP_TIMEOUT "${WAIT_FOR_RTSP_TIMEOUT:-60}"
@@ -5989,7 +6229,8 @@ TUI_CHROME_VIA_JSMPEG=""
 TUI_CHROME_SCALE=""; TUI_CHROME_EXTRA_ARGS=""
 TUI_GUI_USER=""
 TUI_HEALTH_INTERVAL=""; TUI_SCREEN_DELAY=""; TUI_STALL_RETRIES=""
-TUI_VLC_STALL_RETRIES=""; TUI_HEALTH_RETRIES=""; TUI_HEALTH_ACCEPT_AUTH=""
+TUI_VLC_STALL_RETRIES=""; TUI_CORRUPT_DETECT=""; TUI_CORRUPT_RETRIES=""
+TUI_HEALTH_RETRIES=""; TUI_HEALTH_ACCEPT_AUTH=""
 TUI_MIN_UPTIME=""; TUI_SESSION_WAIT=""; TUI_WAYLAND_WAIT=""
 TUI_MAX_MEM_MB=""; TUI_RESTART_SCHEDULE=""
 TUI_DISPLAY_OFF_AT=""; TUI_DISPLAY_ON_AT=""; TUI_SERVICE_MEMORY_MAX=""
@@ -6040,6 +6281,8 @@ _tui_load_config() {
   TUI_SCREEN_DELAY="${SCREEN_DELAY:-120}"
   TUI_STALL_RETRIES="${STALL_RETRIES:-3}"
   TUI_VLC_STALL_RETRIES="${VLC_STALL_RETRIES:-20}"
+  TUI_CORRUPT_DETECT="${CORRUPT_DETECT:-auto}"
+  TUI_CORRUPT_RETRIES="${CORRUPT_RETRIES:-3}"
   TUI_HEALTH_RETRIES="${HEALTH_RETRIES:-6}"
   TUI_HEALTH_ACCEPT_AUTH="${HEALTH_ACCEPT_AUTH_REQUIRED:-true}"
   TUI_MIN_UPTIME="${MIN_UPTIME_BEFORE_START:-60}"
@@ -6342,13 +6585,15 @@ _tui_edit_timing() {
     else
       blank_disp="disabled"
     fi
-    choice=$(_wt_menu "Timing, limits & schedules" "Watchdog cadence, memory guard, schedules, and desktop user." 24 78 15 \
+    choice=$(_wt_menu "Timing, limits & schedules" "Watchdog cadence, memory guard, schedules, and desktop user." 22 78 13 \
       "guiuser"     "Desktop user (GUI_USER): $(_tui_preview_value "$TUI_GUI_USER" auto-detect)" \
       "health"      "Health-check interval: ${TUI_HEALTH_INTERVAL}s" \
       "acceptauth"  "Accept HTTP 401/403 as reachable: ${TUI_HEALTH_ACCEPT_AUTH}" \
       "screen"      "Screen-freeze check delay: ${TUI_SCREEN_DELAY}s" \
       "stall"       "Screen-stall retries (chrome, 0=off): ${TUI_STALL_RETRIES}" \
       "vlcstall"    "Screen-stall retries (vlc, 0=off):    ${TUI_VLC_STALL_RETRIES}" \
+      "corrupt"     "Corrupt-video detect (auto/true/false): ${TUI_CORRUPT_DETECT:-auto}" \
+      "corruptret"  "Corrupt-video retries (0=off):          ${TUI_CORRUPT_RETRIES:-3}" \
       "fail"        "HTTP health-fail retries: ${TUI_HEALTH_RETRIES}" \
       "maxmem"      "Per-instance memory cap (MiB, 0=off): ${TUI_MAX_MEM_MB}" \
       "recycle"     "Daily recycle time (HH:MM, blank=off): $(_tui_preview_value "$TUI_RESTART_SCHEDULE" off)" \
@@ -6365,6 +6610,14 @@ _tui_edit_timing() {
       screen)     v=$(_wt_input "Screen delay (seconds)" "Grace period before freeze detection kicks in:" "$TUI_SCREEN_DELAY") || continue; TUI_SCREEN_DELAY="$v"; TUI_DIRTY="yes" ;;
       stall)      v=$(_wt_input "Chrome stall retries" "Identical-frame hashes before restarting chrome (0 = disable for static signage):" "$TUI_STALL_RETRIES") || continue; TUI_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
       vlcstall)   v=$(_wt_input "VLC stall retries" "Identical-frame hashes before restarting VLC (0 = disable):" "$TUI_VLC_STALL_RETRIES") || continue; TUI_VLC_STALL_RETRIES="$v"; TUI_DIRTY="yes" ;;
+      corrupt)
+        case "${TUI_CORRUPT_DETECT:-auto}" in
+          auto)  TUI_CORRUPT_DETECT="true" ;;
+          true)  TUI_CORRUPT_DETECT="false" ;;
+          *)     TUI_CORRUPT_DETECT="auto" ;;
+        esac
+        TUI_DIRTY="yes" ;;
+      corruptret) v=$(_wt_input "Corrupt-video retries" "Consecutive corrupt-color frames before recovery (0 = disable):" "${TUI_CORRUPT_RETRIES:-3}") || continue; TUI_CORRUPT_RETRIES="$v"; TUI_DIRTY="yes" ;;
       fail)     v=$(_wt_input "Health retries" "Failed HTTP probes before restarting:" "$TUI_HEALTH_RETRIES") || continue; TUI_HEALTH_RETRIES="$v"; TUI_DIRTY="yes" ;;
       maxmem)   v=$(_wt_input "Per-instance memory cap (MiB)" "Restart an instance if its process tree RSS exceeds this many MiB (0 = disabled):" "$TUI_MAX_MEM_MB") || continue; TUI_MAX_MEM_MB="$v"; TUI_DIRTY="yes" ;;
       recycle)  v=$(_wt_input "Scheduled daily recycle" "24-hour local time HH:MM to recycle instances cleanly once per day (blank = disabled):" "$TUI_RESTART_SCHEDULE") || continue; TUI_RESTART_SCHEDULE="$v"; TUI_DIRTY="yes" ;;
@@ -6460,6 +6713,8 @@ _tui_write_all() {
   set_or_append_conf_value SCREEN_DELAY                "$TUI_SCREEN_DELAY"         "$cf"
   set_or_append_conf_value STALL_RETRIES               "$TUI_STALL_RETRIES"        "$cf"
   set_or_append_conf_value VLC_STALL_RETRIES           "$TUI_VLC_STALL_RETRIES"    "$cf"
+  set_or_append_conf_value CORRUPT_DETECT              "${TUI_CORRUPT_DETECT:-auto}" "$cf"
+  set_or_append_conf_value CORRUPT_RETRIES             "${TUI_CORRUPT_RETRIES:-3}" "$cf"
   set_or_append_conf_value HEALTH_RETRIES              "$TUI_HEALTH_RETRIES"       "$cf"
   set_or_append_conf_value HEALTH_ACCEPT_AUTH_REQUIRED "$TUI_HEALTH_ACCEPT_AUTH"   "$cf"
   set_or_append_conf_value INSTANCE_MAX_MEM_MB         "$TUI_MAX_MEM_MB"           "$cf"
@@ -7373,6 +7628,8 @@ status_self() {
     KM_IGNORE_TLS="${IGNORE_TLS_ERRORS:-false}" \
     KM_CHROME_SCALE="${CHROME_SCALE:-}" \
     KM_MAX_MEM_MB="${INSTANCE_MAX_MEM_MB:-0}" \
+    KM_CORRUPT_DETECT="${CORRUPT_DETECT:-auto}" \
+    KM_CORRUPT_RETRIES="${CORRUPT_RETRIES:-3}" \
     KM_RESTART_SCHEDULE="${RESTART_SCHEDULE:-}" \
     KM_DISPLAY_OFF_AT="${DISPLAY_OFF_AT:-}" \
     KM_DISPLAY_ON_AT="${DISPLAY_ON_AT:-}" \
@@ -7402,7 +7659,7 @@ import json, os, time
 e = os.environ
 sf = e.get("KM_STATE_FILE", "")
 state = {}
-if sf and os.path.isfile(sf):
+if sf and os.path.isfile(sf) and not os.path.islink(sf):
     try:
         with open(sf, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -7449,6 +7706,7 @@ for idx, mode, url, url_list, rot_iv, out, res, rot in specs:
             "actual_output": state.get(pfx + "ACTUAL", "unknown"),
             "health_fails": _int_or_zero(state.get(pfx + "HEALTH_FAILS", "0")),
             "stall_count": _int_or_zero(state.get(pfx + "STALL", "0")),
+            "corrupt_count": _int_or_zero(state.get(pfx + "CORRUPT", "0")),
             "rss_mb": _int_or_zero(state.get(pfx + "RSS_MB", "0")),
             "active_url": state.get(pfx + "ACTIVE_URL", "") or url or None,
             "playlist_index": pl_idx,
@@ -7498,6 +7756,8 @@ out_obj = {
         "service_memory_max": e.get("KM_SERVICE_MEMORY_MAX", "") or None,
         "chrome_scale": e.get("KM_CHROME_SCALE", "") or None,
         "health_accept_auth_required": e.get("KM_HEALTH_ACCEPT_AUTH", "true") == "true",
+        "corrupt_detect": e.get("KM_CORRUPT_DETECT", "auto"),
+        "corrupt_retries": _int_or_zero(e.get("KM_CORRUPT_RETRIES", "3")),
     },
     "schedules": {
         "restart_schedule": e.get("KM_RESTART_SCHEDULE", "") or None,
@@ -7669,7 +7929,7 @@ PY
 # the caller's -f check and this read (watchdog exiting), and under
 # set -e a non-zero awk would abort --status mid-output.
 _state_get() {
-  awk -F= -v k="$1" '$1==k{print $2; exit}' "$2" 2>/dev/null || true
+  awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$2" 2>/dev/null || true
 }
 
 # status_runtime_health: the watchdog's own per-tick snapshot (see
@@ -7678,11 +7938,11 @@ _state_get() {
 status_runtime_health() {
   local sf="${STATE_FILE:-/dev/shm/kiosk-monitor.state}"
   printf '\nRuntime health:\n'
-  if [ ! -f "$sf" ]; then
+  if [ ! -f "$sf" ] || [ -L "$sf" ]; then
     printf '  (no watchdog snapshot at %s — service not running, or pre-6.14 version)\n' "$sf"
     return 0
   fi
-  local st_time st_ids now age id verdict window target actual fails stall rss mode marker rss_note
+  local st_time st_ids now age id verdict window target actual fails stall corrupt corrupt_note rss mode marker rss_note
   local active_u pl_idx pl_tot slide_note rc_st rc_src rc_ts
   st_time=$(_state_get "STATE_TIME" "$sf")
   st_ids=$(_state_get "STATE_IDS" "$sf")
@@ -7715,10 +7975,13 @@ status_runtime_health() {
     actual=$(_state_get "STATE_${id}_ACTUAL" "$sf")
     fails=$(_state_get "STATE_${id}_HEALTH_FAILS" "$sf")
     stall=$(_state_get "STATE_${id}_STALL" "$sf")
+    corrupt=$(_state_get "STATE_${id}_CORRUPT" "$sf")
     rss=$(_state_get "STATE_${id}_RSS_MB" "$sf")
     active_u=$(_state_get "STATE_${id}_ACTIVE_URL" "$sf")
     pl_idx=$(_state_get "STATE_${id}_PLAYLIST_INDEX" "$sf")
     pl_tot=$(_state_get "STATE_${id}_PLAYLIST_TOTAL" "$sf")
+    corrupt_note=""
+    [[ "$corrupt" =~ ^[0-9]+$ ]] && [ "$corrupt" -gt 0 ] && corrupt_note=", corrupt ${corrupt}"
     rss_note=""
     [[ "$rss" =~ ^[0-9]+$ ]] && [ "$rss" -gt 0 ] && rss_note=", rss ${rss}MiB"
     slide_note=""
@@ -7727,9 +7990,9 @@ status_runtime_health() {
     fi
     marker='ok'
     [ "${verdict:-healthy}" != "healthy" ] && [ "${verdict:-}" != "display-off" ] && marker='!!'
-    printf '  [%s] Instance %s (%s @ %s): %s — window %s on %s, health-fails %s, stall %s%s%s\n' \
+    printf '  [%s] Instance %s (%s @ %s): %s — window %s on %s, health-fails %s, stall %s%s%s%s\n' \
       "$marker" "$id" "${mode:-?}" "${target:-auto}" "${verdict:-unknown}" \
-      "${window:-unknown}" "${actual:-unknown}" "${fails:-0}" "${stall:-0}" "$rss_note" "$slide_note"
+      "${window:-unknown}" "${actual:-unknown}" "${fails:-0}" "${stall:-0}" "$corrupt_note" "$rss_note" "$slide_note"
   done
   return 0
 }
@@ -7744,8 +8007,7 @@ _doctor_check_config_file() {
 
 _curl_cfg_escape() {
   local s=${1:-}
-  s=${s//$'\r'/}
-  s=${s//$'\n'/}
+  s=$(printf '%s' "$s" | tr -d '\000-\037\177')
   s=${s//\\/\\\\}
   s=${s//\"/\\\"}
   printf '%s' "$s"
@@ -8583,10 +8845,15 @@ _doctor_check_vlc_rtsp_streams() {
     if ! vlc_rtsp_health_enabled; then
       if [ "${HEALTH_RTSP:-auto}" = "false" ]; then
         doctor_warn "instance $id: rtsp health probing disabled (HEALTH_RTSP=false)"
+      elif [ "${HEALTH_RTSP:-auto}" = "true" ]; then
+        doctor_error "instance $id: rtsp health probing unavailable (ffprobe not installed, required by HEALTH_RTSP=true)"
       else
         doctor_warn "instance $id: rtsp health probing unavailable (ffprobe not installed)"
       fi
       continue
+    fi
+    if wayland_placement_verify_enabled && [ "${VLC_STALL_RETRIES:-20}" -eq 0 ]; then
+      doctor_warn "instance $id: VLC_STALL_RETRIES=0 with mapped-window RTSP probe skip active — a frozen VLC holding its window will not trigger RTSP re-probing"
     fi
     if probe_rtsp_url "$url"; then
       doctor_ok "instance $id: rtsp stream answers ($safe_url)"
@@ -9272,6 +9539,85 @@ PY
       fi
     fi
   done
+
+  # VLC-only Birdseye rigs also benefit from Frigate /api/config checks
+  # (version + idle_heartbeat_fps + multi-viewport FIFO desync advice).
+  for id in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_MODE[$id]:-}" = "vlc" ] || continue
+    url="${INSTANCE_URL[$id]:-}"
+    case "$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')" in
+      rtsp*/*/birdseye|rtsp*/*/birdseye\?*) ;;
+      *) continue ;;
+    esac
+    local vlc_host="" cand_origin="" probed_vlc="no"
+    vlc_host=$(python3 - "$url" <<'PY_HOST' 2>/dev/null || true
+import sys
+from urllib.parse import urlsplit
+p = urlsplit(sys.argv[1])
+h = p.hostname or ""
+if ":" in h and not h.startswith("["):
+    h = f"[{h}]"
+print(h)
+PY_HOST
+    )
+    [ -n "$vlc_host" ] || continue
+    local already_seen="no" _po
+    for _po in "${!probed_origins[@]}"; do
+      case "$_po" in
+        "http://${vlc_host}"|"http://${vlc_host}:"*|"https://${vlc_host}"|"https://${vlc_host}:"*)
+          already_seen="yes"; break ;;
+      esac
+    done
+    [ "$already_seen" = "yes" ] && continue
+    local -a vlc_origins=( "http://${vlc_host}:5000" )
+    if [ "${IGNORE_TLS_ERRORS:-false}" = "true" ] || [ -n "${FRIGATE_USER:-}" ]; then
+      vlc_origins+=( "https://${vlc_host}:8971" )
+    fi
+    for cand_origin in "${vlc_origins[@]}"; do
+      [ -z "${probed_origins[$cand_origin]:-}" ] || continue
+      if _frigate_api_get "$cand_origin" "/api/config" 5; then
+        probed_origins[$cand_origin]="done"
+        probed_vlc="yes"
+        local vcfg_tmp vver="" vs_out="" vs_ok="" vs_restream="" vs_hb=""
+        vcfg_tmp=$(mktemp)
+        printf '%s' "$_FRIGATE_API_BODY" > "$vcfg_tmp"
+        if _frigate_api_get "$cand_origin" "/api/version" 3; then
+          vver=$(printf '%s' "$_FRIGATE_API_BODY" | tr -d '\r\n' | head -c 64)
+        fi
+        vs_out=$(KM_VER="$vver" KM_CFG="$vcfg_tmp" python3 - <<'PY_VFRIG' 2>/dev/null
+import json, os
+with open(os.environ["KM_CFG"], "r", encoding="utf-8", errors="replace") as fh:
+    cfg = json.load(fh)
+if not isinstance(cfg, dict):
+    raise SystemExit(1)
+ver = (os.environ.get("KM_VER") or cfg.get("version") or "unknown").strip()
+bs = cfg.get("birdseye") if isinstance(cfg.get("birdseye"), dict) else {}
+hb = bs.get("idle_heartbeat_fps")
+hb_str = str(hb) if hb is not None else "n/a"
+bs_restream = "true" if bs.get("restream") else "false"
+print(f"OK\tv{ver} (birdseye={bs.get('mode','?')} {bs.get('width','?')}x{bs.get('height','?')} restream={bs_restream} idle_heartbeat_fps={hb_str})")
+print("RESTREAM\t" + bs_restream)
+print("HEARTBEAT\t" + hb_str)
+PY_VFRIG
+        ) || vs_out=""
+        rm -f "$vcfg_tmp"
+        if [ -n "$vs_out" ]; then
+          vs_ok=$(awk -F'\t' '$1=="OK"{print $2; exit}' <<<"$vs_out")
+          vs_restream=$(awk -F'\t' '$1=="RESTREAM"{print $2; exit}' <<<"$vs_out")
+          vs_hb=$(awk -F'\t' '$1=="HEARTBEAT"{print $2; exit}' <<<"$vs_out")
+          [ -n "$vs_ok" ] && doctor_ok "Frigate $vs_ok reachable at $cand_origin"
+          if [ "$vs_restream" = "true" ] && { [ "$vs_hb" = "0" ] || [ "$vs_hb" = "0.0" ]; }; then
+            doctor_warn "Frigate at $cand_origin has birdseye.idle_heartbeat_fps=$vs_hb with VLC on RTSP birdseye — set idle_heartbeat_fps: 1.0 (Frigate 0.17+) to avoid idle cadence stalls"
+          fi
+          if [ "$vs_restream" = "true" ]; then
+            doctor_ok "instance $id: multi-viewport tip — if multiple displays share /birdseye RTSP and turn green/pink, deploy contrib/frigate-birdseye-watchdog.sh on the Frigate host"
+          fi
+        fi
+        break
+      fi
+    done
+    [ "$probed_vlc" = "yes" ] || debug "doctor: could not reach Frigate HTTP API for VLC birdseye host $vlc_host"
+  done
 }
 
 # Chromium + Frigate Birdseye combination is a known freeze trap
@@ -9377,7 +9723,7 @@ ALLOWLIST = {
     "VLC_LOOP", "VLC_NO_AUDIO", "VLC_NETWORK_CACHING", "VLC_RTSP_HARDENING",
     "VLC_CLOCK_JITTER", "VLC_CLOCK_SYNCHRO",
     "HEALTH_INTERVAL", "HEALTH_ACCEPT_AUTH_REQUIRED",
-    "STALL_RETRIES", "VLC_STALL_RETRIES", "HEALTH_RETRIES", "SCREEN_DELAY",
+    "STALL_RETRIES", "VLC_STALL_RETRIES", "CORRUPT_DETECT", "CORRUPT_RETRIES", "HEALTH_RETRIES", "SCREEN_DELAY",
     "INSTANCE_MAX_MEM_MB", "RESTART_SCHEDULE", "DISPLAY_OFF_AT", "DISPLAY_ON_AT",
 }
 
@@ -9563,9 +9909,10 @@ for k, v in accepted.items():
             fv = float(v)
             if fv <= 0.0 or fv > 10.0:
                 fail(f"CHROME_SCALE out of range: {v!r}")
-    elif k in ("CHROME_VIA_JSMPEG", "VLC_RTSP_HARDENING"):
+    elif k in ("CHROME_VIA_JSMPEG", "VLC_RTSP_HARDENING", "CORRUPT_DETECT"):
         if vl not in ("auto", "true", "false"):
             fail(f"invalid tristate for {k}: {v!r}")
+        accepted[k] = vl
     elif k == "FRIGATE_BIRDSEYE_AUTO_FILL":
         if vl not in ("", "true", "false"):
             fail(f"invalid FRIGATE_BIRDSEYE_AUTO_FILL: {v!r}")
@@ -9596,7 +9943,7 @@ for k, v in accepted.items():
         check_uint(k, v, 0, 60000)
     elif k == "HEALTH_INTERVAL":
         check_uint(k, v, 5, 3600)
-    elif k in ("STALL_RETRIES", "VLC_STALL_RETRIES"):
+    elif k in ("STALL_RETRIES", "VLC_STALL_RETRIES", "CORRUPT_RETRIES"):
         check_uint(k, v, 0, 10000)
     elif k == "HEALTH_RETRIES":
         check_uint(k, v, 1, 1000)
@@ -9650,6 +9997,8 @@ _apply_remote_parsed_file() {
       HEALTH_ACCEPT_AUTH_REQUIRED)  HEALTH_ACCEPT_AUTH_REQUIRED="$_rv" ;;
       STALL_RETRIES)                STALL_RETRIES="$_rv" ;;
       VLC_STALL_RETRIES)            VLC_STALL_RETRIES="$_rv" ;;
+      CORRUPT_DETECT)               CORRUPT_DETECT="$_rv" ;;
+      CORRUPT_RETRIES)              CORRUPT_RETRIES="$_rv" ;;
       HEALTH_RETRIES)               HEALTH_RETRIES="$_rv" ;;
       SCREEN_DELAY)                 SCREEN_DELAY="$_rv" ;;
       INSTANCE_MAX_MEM_MB)          INSTANCE_MAX_MEM_MB="$_rv" ;;
@@ -10605,6 +10954,7 @@ def main():
                 "window": st.get(pfx + "WINDOW", "unknown"),
                 "health_fails": to_int(st.get(pfx + "HEALTH_FAILS", "0")),
                 "stall_count": to_int(st.get(pfx + "STALL", "0")),
+                "corrupt_count": to_int(st.get(pfx + "CORRUPT", "0")),
                 "rss_mb": to_int(st.get(pfx + "RSS_MB", "0")),
                 "playlist_index": to_int(st.get(pfx + "PLAYLIST_INDEX", "1"), 1),
                 "playlist_total": to_int(st.get(pfx + "PLAYLIST_TOTAL", "1"), 1),
@@ -10861,6 +11211,10 @@ _mqtt_navigate_instance() {
     INSTANCE_ON_WAITING_PAGE[$id]="no"
     INSTANCE_LAST_HASH[$id]=""
     INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_CORRUPT_COUNT[$id]=0
+    INSTANCE_CORRUPT_STREAK[$id]=0
+    INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+    INSTANCE_RELAUNCH_AT[$id]=0
     INSTANCE_FAIL_COUNT[$id]=0
     INSTANCE_FIRST_FRAME_SEEN[$id]="no"
     return 0
@@ -10894,6 +11248,10 @@ _mqtt_check_nav_returns() {
       INSTANCE_ON_WAITING_PAGE[$id]="no"
       INSTANCE_LAST_HASH[$id]=""
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_FAIL_COUNT[$id]=0
       INSTANCE_FIRST_FRAME_SEEN[$id]="no"
       log_instance "$id" "MQTT popup timer expired — returned to $safe_ret"
@@ -10961,6 +11319,10 @@ _drain_mqtt_commands() {
             INSTANCE_DISPLAY_OFF[$id]="yes"
             INSTANCE_OUTPUT_MISS[$id]=0
             INSTANCE_STALL_COUNT[$id]=0
+            INSTANCE_CORRUPT_COUNT[$id]=0
+            INSTANCE_CORRUPT_STREAK[$id]=0
+            INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+            INSTANCE_RELAUNCH_AT[$id]=0
             INSTANCE_NO_WINDOW_COUNT[$id]=0
             log_instance "$id" "display turned off via ${src_label}"
           else
@@ -10983,6 +11345,10 @@ _drain_mqtt_commands() {
           INSTANCE_DISPLAY_OFF[$id]="no"
           INSTANCE_LAST_HASH[$id]=""
           INSTANCE_STALL_COUNT[$id]=0
+          INSTANCE_CORRUPT_COUNT[$id]=0
+          INSTANCE_CORRUPT_STREAK[$id]=0
+          INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+          INSTANCE_RELAUNCH_AT[$id]=0
           INSTANCE_FIRST_FRAME_SEEN[$id]="no"
           log_instance "$id" "display turned on via ${src_label}"
         done
@@ -11107,6 +11473,10 @@ _cli_navigate_instance() {
     INSTANCE_ON_WAITING_PAGE[$id]="no"
     INSTANCE_LAST_HASH[$id]=""
     INSTANCE_STALL_COUNT[$id]=0
+    INSTANCE_CORRUPT_COUNT[$id]=0
+    INSTANCE_CORRUPT_STREAK[$id]=0
+    INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+    INSTANCE_RELAUNCH_AT[$id]=0
     INSTANCE_FAIL_COUNT[$id]=0
     INSTANCE_FIRST_FRAME_SEEN[$id]="no"
     return 0
@@ -11134,6 +11504,10 @@ _cli_navigate_instance() {
       INSTANCE_ON_WAITING_PAGE[$id]="no"
       INSTANCE_LAST_HASH[$id]=""
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_FAIL_COUNT[$id]=0
       INSTANCE_FIRST_FRAME_SEEN[$id]="no"
       log_instance "$id" "CLI navigate: enabling loopback CDP and relaunching to $safe_url"
@@ -11705,6 +12079,9 @@ _send_alert_webhook() {
   _ALERT_LAST_PID=""
   [ -n "${ALERT_WEBHOOK_URL:-}" ] || return 0
   command -v curl >/dev/null 2>&1 || return 0
+  event=$(printf '%s' "$event" | tr -cd 'A-Za-z0-9_.-')
+  [ -n "$event" ] || event="alert"
+  msg=$(printf '%s' "$msg" | tr '\t' ' ' | tr -d '\000-\037\177')
 
   local eff_url
   if ! eff_url=$(_validate_alert_webhook_url "$ALERT_WEBHOOK_URL" 2>/dev/null); then
@@ -12010,6 +12387,27 @@ _doctor_check_alerts() {
   fi
 }
 
+_doctor_check_corrupt_detect() {
+  local mode="${CORRUPT_DETECT:-auto}" retries="${CORRUPT_RETRIES:-3}"
+  if [ "$mode" = "false" ] || [ "$retries" = "0" ]; then
+    doctor_ok "corrupt-video detection disabled (CORRUPT_DETECT=${mode}, CORRUPT_RETRIES=${retries})"
+    return 0
+  fi
+  doctor_ok "corrupt-video detection enabled (CORRUPT_DETECT=${mode}, CORRUPT_RETRIES=${retries})"
+  if [ "${SESSION_TYPE:-}" = "x11" ]; then
+    local id active_any="no"
+    for id in "${INSTANCES[@]}"; do
+      if _corrupt_detect_active_for_instance "$id"; then
+        active_any="yes"
+        break
+      fi
+    done
+    if [ "$active_any" = "yes" ] && ! command -v import >/dev/null 2>&1 && ! command -v maim >/dev/null 2>&1; then
+      doctor_warn "X11 corrupt-video detection requires imagemagick (import) or maim; xwd fallback skips pixel analysis"
+    fi
+  fi
+}
+
 _doctor_check_playlist() {
   local id rot_iv len sth stall_window
   for id in "${INSTANCES[@]}"; do
@@ -12077,6 +12475,7 @@ doctor_self() {
   _doctor_check_frigate
   _doctor_check_chrome_birdseye_strategy
   _doctor_check_vlc_rtsp_streams
+  _doctor_check_corrupt_detect
 
   printf '\nDoctor summary: %s error(s), %s warning(s)\n' "$errors" "$warnings"
   [ "$errors" -eq 0 ]
@@ -12420,6 +12819,8 @@ reload_instances() {
   _DISPLAY_MANUAL_STATE=""; _DISPLAY_SCHED_PREV=""
   INSTANCE_FRIGATE_MATCHES=(); _FRIGATE_ORIGIN_CACHE=()
   INSTANCE_PID=(); INSTANCE_LAST_HASH=(); INSTANCE_STALL_COUNT=(); INSTANCE_FAIL_COUNT=()
+  INSTANCE_CORRUPT_COUNT=(); INSTANCE_CORRUPT_STREAK=()
+  INSTANCE_CORRUPT_COOLDOWN_UNTIL=(); INSTANCE_RELAUNCH_AT=()
   INSTANCE_HEALTHY_SINCE=(); INSTANCE_BACKOFF_UNTIL=()
   INSTANCE_RESTART_LOG=(); INSTANCE_PROFILE_DIR=(); INSTANCE_MATCH=()
   INSTANCE_STALL_THRESHOLD=(); INSTANCE_PAUSED=(); INSTANCE_OUTPUT_MISS=()
@@ -12429,7 +12830,7 @@ reload_instances() {
   INSTANCE_NO_WINDOW_COUNT=(); INSTANCE_IS_FRIGATE=(); INSTANCE_JSMPEG=()
   INSTANCE_JSMPEG_REASON=(); INSTANCE_RSS_MB=(); INSTANCE_LAST_RECYCLE_DAY=()
   INSTANCE_DISPLAY_OFF=()
-  ALERT_LAST_SENT=()
+  [ "$remote_mode" = "remote-cache" ] || ALERT_LAST_SENT=()
   _INSTANCE_CLI_CDP=()
 
   local saved_gui_user="$GUI_USER" saved_log="$LOG" saved_state="$STATE_FILE" saved_lock="$LOCK_FILE"
@@ -12463,6 +12864,10 @@ cleanup() {
   if [ -n "${_SLEEP_PID:-}" ]; then
     kill "$_SLEEP_PID" 2>/dev/null || true
     _SLEEP_PID=""
+  fi
+  if [ -n "${_CAPTURE_TMP:-}" ]; then
+    rm -f "$_CAPTURE_TMP" 2>/dev/null || true
+    _CAPTURE_TMP=""
   fi
   _stop_mqtt_bridge 2>/dev/null || true
   if [ -n "${MQTT_CMD_FILE:-}" ]; then
@@ -12588,6 +12993,23 @@ while true; do
     fi
   done
 
+  # Non-blocking delayed relaunches (e.g. 3s RTSP reader flush after corrupt video).
+  for id in "${INSTANCES[@]}"; do
+    [ "${INSTANCE_RELAUNCH_AT[$id]:-0}" -gt 0 ] || continue
+    if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ] || [ "${INSTANCE_PAUSED[$id]:-no}" = "yes" ]; then
+      INSTANCE_RELAUNCH_AT[$id]=0
+      state_dirty="yes"
+      continue
+    fi
+    if [ "$now" -ge "${INSTANCE_RELAUNCH_AT[$id]}" ]; then
+      INSTANCE_RELAUNCH_AT[$id]=0
+      refresh_outputs || true
+      launch_instance "$id" || log_instance "$id" "delayed relaunch failed; will retry"
+      INSTANCE_LAST_HASH[$id]=$(capture_output_hash "$id" || true)
+      state_dirty="yes"
+    fi
+  done
+
   if [ "$now" -ge "$next_health_due" ]; then
   next_health_due=$((now + HEALTH_INTERVAL))
   state_dirty="yes"
@@ -12652,6 +13074,10 @@ while true; do
         INSTANCE_DISPLAY_OFF[$id]="no"
         INSTANCE_LAST_HASH[$id]=""
         INSTANCE_STALL_COUNT[$id]=0
+        INSTANCE_CORRUPT_COUNT[$id]=0
+        INSTANCE_CORRUPT_STREAK[$id]=0
+        INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+        INSTANCE_RELAUNCH_AT[$id]=0
         INSTANCE_FIRST_FRAME_SEEN[$id]="no"
         log_instance "$id" "display restored by schedule (${DISPLAY_OFF_AT}-${DISPLAY_ON_AT})"
       fi
@@ -12659,6 +13085,10 @@ while true; do
     if [ "${INSTANCE_DISPLAY_OFF[$id]:-no}" = "yes" ]; then
       INSTANCE_OUTPUT_MISS[$id]=0
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_NO_WINDOW_COUNT[$id]=0
       continue
     fi
@@ -12681,6 +13111,10 @@ while true; do
         declare -F _send_alert_webhook >/dev/null 2>&1 \
           && _send_alert_webhook "$id" "output_disconnected" "Output '${INSTANCE_OUTPUT[$id]}' not connected (${INSTANCE_OUTPUT_MISS[$id]} consecutive checks) — pausing" || true
         stop_instance "$id"
+        INSTANCE_CORRUPT_COUNT[$id]=0
+        INSTANCE_CORRUPT_STREAK[$id]=0
+        INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+        INSTANCE_RELAUNCH_AT[$id]=0
         INSTANCE_PAUSED[$id]="yes"
         continue
       fi
@@ -12696,6 +13130,10 @@ while true; do
       INSTANCE_RESTART_LOG[$id]=""
       INSTANCE_FIRST_FRAME_SEEN[$id]="no"
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_FAIL_COUNT[$id]=0
       INSTANCE_HEALTHY_SINCE[$id]=0
       INSTANCE_BACKOFF_UNTIL[$id]=0
@@ -12715,12 +13153,22 @@ while true; do
       INSTANCE_BACKOFF_UNTIL[$id]=0
       INSTANCE_LAST_HASH[$id]=""
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_FAIL_COUNT[$id]=0
       INSTANCE_FIRST_FRAME_SEEN[$id]="no"
       INSTANCE_HEALTHY_SINCE[$id]=0
       refresh_outputs || true
       launch_instance "$id" || log_instance "$id" "relaunch after backoff failed; will retry"
       INSTANCE_LAST_HASH[$id]=$(capture_output_hash "$id" || true)
+      continue
+    fi
+
+    # 0.6. Pending delayed relaunch (non-blocking flush window)
+    if [ "${INSTANCE_RELAUNCH_AT[$id]:-0}" -gt 0 ]; then
+      debug_instance "$id" "waiting for scheduled relaunch ($(( INSTANCE_RELAUNCH_AT[$id] - now ))s remaining)"
       continue
     fi
 
@@ -12737,6 +13185,7 @@ while true; do
     #      the instance was handled as misplaced this tick and the
     #      remaining checks must be skipped.
     if ! placement_watchdog_step "$id" "$now"; then
+      INSTANCE_CORRUPT_COUNT[$id]=0
       INSTANCE_HEALTHY_SINCE[$id]=0
       continue
     fi
@@ -12746,10 +13195,12 @@ while true; do
     #      doubt can't call out. Non-zero means the instance was
     #      restarted this tick; skip its remaining checks.
     if ! no_window_watchdog_step "$id" "$now"; then
+      INSTANCE_CORRUPT_COUNT[$id]=0
       INSTANCE_HEALTHY_SINCE[$id]=0
       continue
     fi
     if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" = "yes" ]; then
+      INSTANCE_CORRUPT_COUNT[$id]=0
       INSTANCE_HEALTHY_SINCE[$id]=0
     fi
 
@@ -12788,6 +13239,10 @@ while true; do
       stop_instance "$id"
       INSTANCE_LAST_HASH[$id]=""
       INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
+      INSTANCE_CORRUPT_STREAK[$id]=0
+      INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+      INSTANCE_RELAUNCH_AT[$id]=0
       INSTANCE_FAIL_COUNT[$id]=0
       INSTANCE_FIRST_FRAME_SEEN[$id]="no"
       INSTANCE_HEALTHY_SINCE[$id]=0
@@ -12805,6 +13260,15 @@ while true; do
         log_instance "$id" "target $(_redact_url_credentials "${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]}}") now reachable — waiting page will redirect"
         INSTANCE_ON_WAITING_PAGE[$id]="no"
       fi
+      # Cold-boot Frigate verification recovery for non-birdseye URLs.
+      if [ "${INSTANCE_MODE[$id]:-}" = "chrome" ] && [ "${INSTANCE_IS_FRIGATE[$id]:-}" = "no" ]; then
+        _cb_u="${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}"
+        _cb_o=$(_frigate_extract_origin "$_cb_u" 2>/dev/null || true)
+        if [ -n "$_cb_o" ] && [ -z "${_FRIGATE_ORIGIN_CACHE[$_cb_o]:-}" ] && is_frigate_url "$_cb_u"; then
+          INSTANCE_IS_FRIGATE[$id]="yes"
+          debug_instance "$id" "origin $_cb_o verified as Frigate after becoming reachable"
+        fi
+      fi
       # Cold-boot CHROME_VIA_JSMPEG=auto recovery: if the startup probe failed
       # before the network/Frigate came up, re-probe now and relaunch with
       # force-jsmpeg.js immediately rather than waiting for an MSE freeze.
@@ -12812,6 +13276,10 @@ while true; do
         stop_instance "$id"
         INSTANCE_LAST_HASH[$id]=""
         INSTANCE_STALL_COUNT[$id]=0
+        INSTANCE_CORRUPT_COUNT[$id]=0
+        INSTANCE_CORRUPT_STREAK[$id]=0
+        INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
+        INSTANCE_RELAUNCH_AT[$id]=0
         INSTANCE_FAIL_COUNT[$id]=0
         INSTANCE_FIRST_FRAME_SEEN[$id]="no"
         INSTANCE_HEALTHY_SINCE[$id]=0
@@ -12822,7 +13290,8 @@ while true; do
       INSTANCE_FAIL_COUNT[$id]=0
       if [ "${INSTANCE_HEALTHY_SINCE[$id]:-0}" -eq 0 ] \
          && [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" != "yes" ] \
-         && [ "${INSTANCE_STALL_COUNT[$id]:-0}" -eq 0 ]; then
+         && [ "${INSTANCE_STALL_COUNT[$id]:-0}" -eq 0 ] \
+         && [ "${INSTANCE_CORRUPT_COUNT[$id]:-0}" -eq 0 ]; then
         INSTANCE_HEALTHY_SINCE[$id]=$now
       fi
     else
@@ -12848,35 +13317,59 @@ while true; do
       fi
     fi
 
-    # 4. freeze / stall detection via per-output hash (0 disables freeze restarts)
+    # 4. freeze / stall and corrupt-video detection in a single output capture
     threshold="${INSTANCE_STALL_THRESHOLD[$id]:-$STALL_RETRIES}"
     [[ "$threshold" =~ ^[0-9]+$ ]] || threshold=0
-    if [ "$threshold" -eq 0 ]; then
+    need_stall=0
+    [ "$threshold" -gt 0 ] && need_stall=1
+    [ "$need_stall" -eq 0 ] && INSTANCE_STALL_COUNT[$id]=0
+    need_corrupt=0
+    if [ "${INSTANCE_WINDOW_ABSENT[$id]:-}" != "yes" ] && _corrupt_detect_active_for_instance "$id"; then
+      need_corrupt=1
+    fi
+    [ "$need_corrupt" -eq 0 ] && INSTANCE_CORRUPT_COUNT[$id]=0
+    if [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then
       INSTANCE_STALL_COUNT[$id]=0
-    elif [ "${INSTANCE_ON_WAITING_PAGE[$id]:-no}" = "yes" ]; then
-      INSTANCE_STALL_COUNT[$id]=0
+      INSTANCE_CORRUPT_COUNT[$id]=0
       INSTANCE_LAST_HASH[$id]=""
-    elif [ "$proc_age" -ge "$SCREEN_DELAY" ]; then
-      curr_hash=$(capture_output_hash "$id" || true)
-      if [ -n "$curr_hash" ]; then
-        if [ -n "${INSTANCE_LAST_HASH[$id]}" ] && [ "$curr_hash" = "${INSTANCE_LAST_HASH[$id]}" ]; then
-          if [ "${INSTANCE_FIRST_FRAME_SEEN[$id]:-no}" = "yes" ]; then
-            INSTANCE_STALL_COUNT[$id]=$((INSTANCE_STALL_COUNT[$id] + 1))
-            INSTANCE_HEALTHY_SINCE[$id]=0
-            log_instance "$id" "screen unchanged ${INSTANCE_STALL_COUNT[$id]}/${threshold}"
+    elif [ "$proc_age" -ge "$SCREEN_DELAY" ] && { [ "$need_stall" -eq 1 ] || [ "$need_corrupt" -eq 1 ]; }; then
+      if capture_output_frame "$id" "$need_corrupt"; then
+        if [ "$need_stall" -eq 1 ] && [ -n "$CAPTURED_HASH" ]; then
+          if [ -n "${INSTANCE_LAST_HASH[$id]}" ] && [ "$CAPTURED_HASH" = "${INSTANCE_LAST_HASH[$id]}" ]; then
+            if [ "${INSTANCE_FIRST_FRAME_SEEN[$id]:-no}" = "yes" ]; then
+              INSTANCE_STALL_COUNT[$id]=$((INSTANCE_STALL_COUNT[$id] + 1))
+              INSTANCE_HEALTHY_SINCE[$id]=0
+              log_instance "$id" "screen unchanged ${INSTANCE_STALL_COUNT[$id]}/${threshold}"
+            else
+              debug_instance "$id" "screen unchanged but no first frame yet — stall counter held at 0"
+            fi
           else
-            debug_instance "$id" "screen unchanged but no first frame yet — stall counter held at 0"
+            if [ -n "${INSTANCE_LAST_HASH[$id]}" ] && [ "${INSTANCE_FIRST_FRAME_SEEN[$id]:-no}" != "yes" ]; then
+              INSTANCE_FIRST_FRAME_SEEN[$id]="yes"
+              debug_instance "$id" "first rendered frame observed — stall detection engaged"
+            fi
+            INSTANCE_STALL_COUNT[$id]=0
+            INSTANCE_LAST_HASH[$id]=$CAPTURED_HASH
           fi
-        else
-          if [ -n "${INSTANCE_LAST_HASH[$id]}" ] && [ "${INSTANCE_FIRST_FRAME_SEEN[$id]:-no}" != "yes" ]; then
-            INSTANCE_FIRST_FRAME_SEEN[$id]="yes"
-            debug_instance "$id" "first rendered frame observed — stall detection engaged"
+        fi
+        # Evaluated regardless of INSTANCE_FIRST_FRAME_SEEN so solid BT.601/BT.709
+        # zero-buffer green screens from frame 1 are still caught.
+        if [ "$need_corrupt" -eq 1 ] && [ "$CAPTURED_CORRUPT" != "skip" ]; then
+          if [ "$CAPTURED_CORRUPT" = "yes" ]; then
+            INSTANCE_CORRUPT_COUNT[$id]=$(( ${INSTANCE_CORRUPT_COUNT[$id]:-0} + 1 ))
+            INSTANCE_HEALTHY_SINCE[$id]=0
+            log_instance "$id" "corrupt video colors detected (${CAPTURED_CORRUPT_DETAIL}) ${INSTANCE_CORRUPT_COUNT[$id]}/${CORRUPT_RETRIES}"
+          else
+            if [ "${INSTANCE_CORRUPT_COUNT[$id]:-0}" -gt 0 ] || [ "${INSTANCE_CORRUPT_STREAK[$id]:-0}" -gt 0 ]; then
+              log_instance "$id" "video colors back to normal — clearing corrupt state"
+            fi
+            INSTANCE_CORRUPT_COUNT[$id]=0
+            INSTANCE_CORRUPT_STREAK[$id]=0
+            INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=0
           fi
-          INSTANCE_STALL_COUNT[$id]=0
-          INSTANCE_LAST_HASH[$id]=$curr_hash
         fi
       else
-        debug_instance "$id" "hash capture returned empty; skipping"
+        debug_instance "$id" "frame capture returned empty; skipping"
       fi
     fi
 
@@ -12886,7 +13379,40 @@ while true; do
       INSTANCE_RESTART_LOG[$id]=""
     fi
 
-    # 6. decide whether to restart
+    # 6. decide whether to restart (corrupt-video before freeze to avoid dual alerts)
+    if [ "${CORRUPT_RETRIES:-3}" -gt 0 ] \
+       && [ "${INSTANCE_CORRUPT_COUNT[$id]:-0}" -ge "${CORRUPT_RETRIES:-3}" ]; then
+      _c_cd="${INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]:-0}"
+      if [ "$_c_cd" -gt "$now" ]; then
+        debug_instance "$id" "corrupt video persists; restart held by cooldown ($((_c_cd - now))s remaining)"
+        declare -F _send_alert_webhook >/dev/null 2>&1 \
+          && _send_alert_webhook "$id" "corrupt_stream" "Corrupt video colors persist (${CAPTURED_CORRUPT_DETAIL:-chroma desync}) — likely upstream server/encoder issue; next local retry in $((_c_cd - now))s" || true
+        INSTANCE_STALL_COUNT[$id]=0
+      else
+        _c_streak=$(( ${INSTANCE_CORRUPT_STREAK[$id]:-0} + 1 ))
+        INSTANCE_CORRUPT_STREAK[$id]="$_c_streak"
+        _c_wait=$(_corrupt_cooldown_seconds "$_c_streak")
+        INSTANCE_CORRUPT_COOLDOWN_UNTIL[$id]=$((now + _c_wait))
+        _c_delay=0
+        if [ "${INSTANCE_MODE[$id]:-}" = "vlc" ]; then
+          case "${INSTANCE_ACTIVE_URL[$id]:-${INSTANCE_URL[$id]:-}}" in
+            rtsp://*|rtsps://*) _c_delay=3 ;;
+          esac
+        fi
+        if [ "$_c_streak" -gt 1 ]; then
+          log_instance "$id" "corrupt video persists across restarts (streak ${_c_streak}; ${CAPTURED_CORRUPT_DETAIL:-chroma desync}) — restarting (if multi-viewport Frigate Birdseye, check server-side FIFO/go2rtc; next retry cooldown ${_c_wait}s)"
+        else
+          log_instance "$id" "corrupt video detected (${CAPTURED_CORRUPT_DETAIL:-chroma desync}) — restarting"
+        fi
+        declare -F _send_alert_webhook >/dev/null 2>&1 \
+          && _send_alert_webhook "$id" "corrupt_stream" "Corrupt video colors detected (${INSTANCE_CORRUPT_COUNT[$id]}/${CORRUPT_RETRIES}; ${CAPTURED_CORRUPT_DETAIL:-chroma desync}) — restarting" || true
+        _maybe_auto_flip_chrome_via_jsmpeg_on_freeze "$id"
+        INSTANCE_CORRUPT_COUNT[$id]=0
+        INSTANCE_STALL_COUNT[$id]=0
+        record_restart_instance "$id" "$_c_delay"
+        continue
+      fi
+    fi
     threshold="${INSTANCE_STALL_THRESHOLD[$id]:-$STALL_RETRIES}"
     [[ "$threshold" =~ ^[0-9]+$ ]] || threshold=0
     if [ "$threshold" -gt 0 ] && [ "${INSTANCE_STALL_COUNT[$id]}" -ge "$threshold" ]; then
@@ -12936,6 +13462,10 @@ while true; do
     if [ "${INSTANCE_NAV_RETURN_AT[$_wid]:-0}" -gt 0 ] \
        && [ "${INSTANCE_NAV_RETURN_AT[$_wid]}" -lt "$next_wake" ]; then
       next_wake="${INSTANCE_NAV_RETURN_AT[$_wid]}"
+    fi
+    if [ "${INSTANCE_RELAUNCH_AT[$_wid]:-0}" -gt 0 ] \
+       && [ "${INSTANCE_RELAUNCH_AT[$_wid]}" -lt "$next_wake" ]; then
+      next_wake="${INSTANCE_RELAUNCH_AT[$_wid]}"
     fi
   done
   if [ "$next_remote_due" -gt 0 ] && [ "$next_remote_due" -lt "$next_wake" ]; then

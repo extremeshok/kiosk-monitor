@@ -33,7 +33,7 @@
     "description": "Self-contained Bash kiosk watchdog with interactive TUI for Raspberry Pi OS trixie (Wayland/labwc and X11). Supervises Chromium and hardware-decoded VLC across one or two HDMI outputs with pixel-freeze detection, Frigate NVR JSMpeg bypass, Home Assistant MQTT Auto-Discovery, alert webhooks, remote CLI control, CDP playlist rotation, and pull-based remote fleet config.",
     "applicationCategory": "UtilitiesApplication",
     "operatingSystem": "Raspberry Pi OS (Debian 13 trixie, Linux)",
-    "softwareVersion": "6.18.0",
+    "softwareVersion": "6.19.0",
     "url": "https://extremeshok.github.io/kiosk-monitor/",
     "downloadUrl": "https://github.com/extremeshok/kiosk-monitor/releases/latest",
     "installUrl": "https://extremeshok.github.io/kiosk-monitor/#builder",
@@ -1414,7 +1414,7 @@
       <a class="brand" href="#top" aria-label="kiosk-monitor home">
         <span class="brand-dot" aria-hidden="true"></span>
         <span>kiosk-monitor</span>
-        <span class="ver-pill">v6.18.0</span>
+        <span class="ver-pill">v6.19.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="#builder">Config Builder</a>
@@ -1896,7 +1896,7 @@
               </div>
               <div id="alert-body" class="hidden">
                 <p class="help-text" style="margin: 0 0 12px;">
-                  Non-blocking outage alerts for storm backoff, OOM kills, disconnected HDMI outputs, dead RTSP feeds, and pixel freezes. Local-only (denied in remote config overlays).
+                  Non-blocking outage alerts for storm backoff, OOM kills, disconnected HDMI outputs, dead RTSP feeds, corrupt video (<code>corrupt_stream</code>), and pixel freezes. Local-only (denied in remote config overlays).
                 </p>
                 <div class="field-grid">
                   <div class="field full">
@@ -1945,7 +1945,7 @@
             <!-- Fleet Remote Config -->
             <div class="card">
               <div class="card-header" id="remote-head">
-                <h3 class="card-title">Fleet Remote Config Sync <span class="badge">39-key allowlist</span></h3>
+                <h3 class="card-title">Fleet Remote Config Sync <span class="badge">41-key allowlist</span></h3>
                 <label class="switch" aria-label="Enable Fleet Remote Config">
                   <input type="checkbox" id="remoteEnabled">
                   <span class="slider"></span>
@@ -2108,7 +2108,7 @@
               </tr>
               <tr>
                 <td>Zero-flicker <strong>CDP playlist rotation</strong> &amp; remote fleet sync</td>
-                <td class="col-km"><span class="yes">Yes (39-key allowlist)</span></td>
+                <td class="col-km"><span class="yes">Yes (41-key allowlist)</span></td>
                 <td class="no">No</td>
                 <td class="no">No</td>
                 <td class="part">Partial</td>
@@ -2282,7 +2282,7 @@
                 <span class="badge">CDP Rotation</span>
               </div>
               <h3>Playlists &amp; Remote Fleet Config</h3>
-              <p>Zero-flicker loopback CDP <code>URL_LIST</code> playlists, static-poster <code>STALL_RETRIES=0</code>, and pull-based HTTPS <code>{hostname}</code> overlays with a 39-key allowlist.</p>
+              <p>Zero-flicker loopback CDP <code>URL_LIST</code> playlists, static-poster <code>STALL_RETRIES=0</code>, and pull-based HTTPS <code>{hostname}</code> overlays with a 41-key allowlist.</p>
             </div>
             <span class="guide-link">Read Signage &amp; Fleet Guide &rarr;</span>
           </a>
